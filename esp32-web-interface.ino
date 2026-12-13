@@ -46,6 +46,7 @@
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
 #include <Update.h>
+#include <esp_ota_ops.h>
 #include <FS.h>
 #include <Ticker.h>
 
@@ -289,21 +290,48 @@ static volatile uint8_t canFwState = CANFW_IDLE;
 // that reinits the driver or injects frames must refuse while this holds —
 // tearing the driver down under the task kills the transfer mid-flash.
 static bool canFwBusy() { return canFwState == CANFW_WAITBOOT || canFwState == CANFW_FLASHING; }
+// A UART firmware update is one HTTP request per page, and between them loop()
+// would run the SSE stream and MQTT, and other tabs /cmd: their "get ..." bytes
+// would land in the bootloader's page stream and wreck the flash. Held from the
+// bootloader handshake to the last page; lapses if the browser stops sending
+// pages for 30 s (a closed tab must not lock the inverter out).
+static bool uartFwActive = false;
+static uint32_t uartFwLastMs = 0;
+static bool uartFwBusy()
+{
+  if (uartFwActive && millis() - uartFwLastMs > 30000) uartFwActive = false;
+  return uartFwActive;
+}
 static volatile uint16_t canFwPage = 0;
 static volatile uint16_t canFwPages = 0;
 static String canFwMsg = "";
 static String canFwPath = "";
 
+// Where a parameter's entry object starts in the cached JSON, or -1. Only a
+// top-level key counts ("name" then ':' then '{'): the same text as a value
+// ("unit":"V") or as a field inside an entry ("id":12) is skipped, or a
+// lookup could resolve to another parameter and `set` would write it
+static int canFindParamEntry(const String& name) {
+  const String search = "\"" + name + "\"";
+  const int n = canParamJson.length();
+  for (int pos = canParamJson.indexOf(search); pos >= 0; pos = canParamJson.indexOf(search, pos + 1)) {
+    int i = pos + search.length();
+    while (i < n && isspace((unsigned char)canParamJson[i])) i++;
+    if (i >= n || canParamJson[i] != ':') continue;
+    i++;
+    while (i < n && isspace((unsigned char)canParamJson[i])) i++;
+    if (i < n && canParamJson[i] == '{') return i;
+  }
+  return -1;
+}
+
 // Look up parameter ID by name from cached JSON
 // JSON format: {"name":{"id":12,"unit":"V",...},"name2":{...}}
 static int canGetParamId(const String& name) {
   if (!canParamCacheLoaded) return -1;
-  String search = "\"" + name + "\"";
-  int pos = canParamJson.indexOf(search);
-  if (pos < 0) return -1;
   // Find "id" within this entry's object only — entries without an id
   // (e.g. serial) must not pick up the next entry's id
-  int objStart = canParamJson.indexOf('{', pos + search.length());
+  int objStart = canFindParamEntry(name);
   if (objStart < 0) return -1;
   int objEnd = canParamJson.indexOf('}', objStart); // entries are flat objects
   int idPos = canParamJson.indexOf("\"id\"", objStart);
@@ -314,6 +342,7 @@ static int canGetParamId(const String& name) {
 }
 
 // Download parameter database from device via segmented SDO
+static uint32_t canCacheAttemptMs = 0; // last failed on-demand download (0 = try now)
 static bool canDownloadParamCache() {
   if (!canMode || !canDriverIsRunning()) return false;
   DBG_OUTPUT_PORT.println("CAN: downloading parameter database...");
@@ -667,7 +696,11 @@ bool createNextSDFile()
 {
   char filename[50];
 
-  uint32_t nextFileIndex = deleteOldest(RESERVED_SD_SPACE);
+  // Keep 2 GB free, or a quarter of a smaller card: a fixed 2 GB on a 1 or
+  // 2 GB card deleted every log at each start
+  uint64_t total = SD_MMC.totalBytes();
+  uint64_t reserve = total / 4 < (uint64_t)RESERVED_SD_SPACE ? total / 4 : (uint64_t)RESERVED_SD_SPACE;
+  uint32_t nextFileIndex = deleteOldest(reserve);
 
   if(haveRTC)
     nextFileIndex = 0; //have a date so restart index from 0 (still needed in case serial stream fails to start)
@@ -725,7 +758,10 @@ uint32_t deleteOldest(uint64_t spaceRequired)
         if(t > nextIndex)
           nextIndex = t;
       }
-      if(!file.isDirectory())
+      // Only the logger's own .bin files are counted and recycled: anything
+      // else on the card (notes, other data) is the user's
+      String base = file.name();
+      if(!file.isDirectory() && base.endsWith(".bin"))
       {
         fileCount++;
         if((oldestTime==0) || (t<oldestTime))
@@ -747,7 +783,11 @@ uint32_t deleteOldest(uint64_t spaceRequired)
         if(SD_MMC.remove(oldestFileName))
           DBG_OUTPUT_PORT.println("Deleted file: " + oldestFileName);
         else
-          DBG_OUTPUT_PORT.println("Couldn't delete: " + oldestFileName);
+        {
+          // It would be the oldest again next pass: stop, or loop() hangs here
+          DBG_OUTPUT_PORT.println("Couldn't delete: " + oldestFileName + ", not freeing more space");
+          break;
+        }
       }
       else
       {
@@ -876,8 +916,10 @@ static void cfgMirrorRemove(const char* path)
 
 // Boot: restore mirrored files an update erased, and mirror files that are
 // newer than (or missing from) NVS — e.g. settings saved by older firmware
+static const char* SETTINGS_TMP = "/settings.tmp"; // saveSettings' staging file
 static void cfgBootSync()
 {
+  if (SPIFFS.exists(SETTINGS_TMP)) SPIFFS.remove(SETTINGS_TMP); // a save cut short by a power loss
   Preferences prefs;
   if (!prefs.begin("oicfg", false)) return;
   for (const weblogic::CfgMirrorFile& m : weblogic::CFG_MIRRORED) {
@@ -925,6 +967,34 @@ static void cfgResetAll()
   mqttPublisher.reset(); // its password lives in NVS of its own
 }
 
+// A GPIO the board can actually use for a link pin. The flash (and octal
+// PSRAM) pins pass a plain range check, but switching one to GPIO crashes the
+// chip, and the setting is saved first and mirrored to NVS, so the board would
+// boot-loop until a USB erase. Input-only pins can't drive TX or an enable pin.
+static bool usableGpio(int pin, bool output)
+{
+  if (pin < 0 || pin > 48 || !GPIO_IS_VALID_GPIO(pin)) return false;
+  if (output && !GPIO_IS_VALID_OUTPUT_GPIO(pin)) return false;
+#if defined(CONFIG_IDF_TARGET_ESP32)
+  if (pin >= 6 && pin <= 11) return false;
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+#ifdef BOARD_HAS_PSRAM
+  if (pin >= 26 && pin <= 37) return false;
+#else
+  if (pin >= 26 && pin <= 32) return false;
+#endif
+#endif
+  return true;
+}
+// sanitizePin, then the board check: an unusable required pin falls back to
+// `fallback`, an unusable optional one to -1 (unused)
+static int boardPin(int pin, int fallback, bool output, bool optional = false)
+{
+  pin = weblogic::sanitizePin(pin, fallback, optional);
+  if (optional && pin == -1) return -1;
+  return usableGpio(pin, output) ? pin : (optional ? -1 : fallback);
+}
+
 // Fresh install = no settings.json and no trace of any earlier firmware: the
 // Wi-Fi driver keeps its mode and network config in NVS ("nvs.net80211") from
 // the first time any firmware starts Wi-Fi, and an update leaves NVS alone. So
@@ -937,7 +1007,12 @@ static void detectFreshInstall()
   Preferences p;
   bool marked = false;
   if (p.begin("oisetup", true)) { marked = p.getBool("fresh", false); p.end(); }
-  if (SPIFFS.exists("/settings.json")) { freshInstall = false; }
+  if (SPIFFS.exists("/settings.json")) {
+    // Settings can also arrive without a save (a restored backup): drop the
+    // marker so a later "Reset settings" doesn't make the board new again
+    freshInstall = false;
+    if (marked && p.begin("oisetup", false)) { p.remove("fresh"); p.end(); }
+  }
   else if (marked) { freshInstall = true; }
   else {
     // Any entry the Wi-Fi driver has stored (mode, networks) means some
@@ -968,8 +1043,10 @@ static void applyStarterApPassword()
   size_t len = cfg.ap.ssid_len ? cfg.ap.ssid_len : strnlen((const char*)cfg.ap.ssid, sizeof(cfg.ap.ssid));
   String ssid = String((const char*)cfg.ap.ssid).substring(0, len);
   if (!ssid.startsWith("ESP_")) return;
+  // Marked done first: if power fails mid-write, the next boot must not apply
+  // it again over an access point the user has since set up
+  if (p.begin("oisetup", false)) { p.putBool("appw", true); p.end(); }
   if (WiFi.softAP(ssid.c_str(), STARTER_AP_PASSWORD)) {
-    if (p.begin("oisetup", false)) { p.putBool("appw", true); p.end(); }
     DBG_OUTPUT_PORT.printf("Wi-Fi: starter access point %s now uses the default password\n", ssid.c_str());
   }
 }
@@ -1039,10 +1116,21 @@ static void espOtaReset(){
   espOtaFwLen = espOtaFsLen = espOtaAppDone = espOtaFsDone = 0;
 }
 
+// Finishing the app half (Update.end on U_FLASH) already made it the boot
+// partition. If the filesystem half then fails, boot the running app again:
+// a new app on an old, half-written filesystem is the worse mix, and the
+// update can simply be installed again
 static void espOtaFail(const String& msg){
   if(espOtaErr.length() == 0) espOtaErr = msg;
+  const bool appSwitched = (espOtaPhase == 2);
+  const bool open = (espOtaPhase == 1 || espOtaPhase == 2);
   espOtaPhase = 4;
-  Update.abort();
+  if(open) Update.abort(); // or Update stays "already running" until a reboot
+  if(appSwitched){
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    if(running) esp_ota_set_boot_partition(running);
+    espOtaErr += ". The filesystem was only partly written: install the update again before restarting";
+  }
   DBG_OUTPUT_PORT.println("ESP OTA error: " + espOtaErr);
 }
 
@@ -1067,8 +1155,8 @@ static void espOtaFeed(const uint8_t* data, size_t len){
       espOtaAppDone += n; i += n;
       if(espOtaAppDone == espOtaFwLen){
         if(!Update.end(true)){ espOtaFail(Update.errorString()); return; }
+        espOtaPhase = 2; // the new app is now the boot partition (espOtaFail rolls it back)
         if(!Update.begin(espOtaFsLen, U_SPIFFS)){ espOtaFail(Update.errorString()); return; }
-        espOtaPhase = 2;
       }
     } else { // espOtaPhase == 2
       size_t want = espOtaFsLen - espOtaFsDone;
@@ -1084,6 +1172,7 @@ static void espOtaFeed(const uint8_t* data, size_t len){
 }
 
 static bool espOtaUploadRejected = false; // upload arrived while the URL-download task owned Update
+static bool espOtaUploadActive = false;   // a browser upload owns Update (and the espOta* state)
 
 void handleEspUpdateUpload(){
   if(server.uri() != "/espupdate") return;
@@ -1097,19 +1186,24 @@ void handleEspUpdateUpload(){
       return;
     }
     espOtaReset();
+    espOtaUploadActive = true;
     DBG_OUTPUT_PORT.println("ESP OTA start: " + upload.filename);
   } else if(upload.status == UPLOAD_FILE_WRITE){
     if(espOtaUploadRejected) return;
     espOtaFeed(upload.buf, upload.currentSize);
   } else if(upload.status == UPLOAD_FILE_END){
     if(espOtaUploadRejected) return;
+    espOtaUploadActive = false;
+    if(espOtaPhase < 3) espOtaFail("Incomplete OTA image"); // a short file: close Update
     espOtaDone = true;
     espOtaOk = (espOtaPhase == 3);
-    if(!espOtaOk && espOtaErr.length() == 0) espOtaErr = "Incomplete OTA image";
     if(espOtaOk) DBG_OUTPUT_PORT.println("ESP OTA complete: app " + String(espOtaFwLen) + " + fs " + String(espOtaFsLen) + " bytes");
   } else if(upload.status == UPLOAD_FILE_ABORTED){
-    espOtaDone = true; espOtaOk = false; espOtaErr = "Upload aborted";
-    Update.abort();
+    // A rejected upload never owned Update: aborting would kill the URL task's image
+    if(espOtaUploadRejected) return;
+    espOtaUploadActive = false;
+    if(espOtaPhase < 3) espOtaFail("Upload aborted");
+    espOtaDone = true; espOtaOk = false;
   }
 }
 
@@ -1165,6 +1259,7 @@ static int espOtaGet(Net& net, const weblogic::HttpUrl& u, String& location){
 // the web server stays responsive and the UI can poll /espupdate-status.
 static void espOtaDownloadTask(void* param){
   (void)param;
+  {  // scoped: vTaskDelete(NULL) never returns, so locals must be gone first
   espOtaReset();
   espOtaDlPct = 0; espOtaDlState = 1;
 
@@ -1187,6 +1282,7 @@ static void espOtaDownloadTask(void* param){
   }
   if(espOtaErr.length() == 0 && code != 200)
     espOtaErr = weblogic::httpIsRedirect(code) ? String("Too many redirects") : String("Download HTTP ") + code;
+  if(espOtaPhase < 3) espOtaFail(espOtaErr.length() ? espOtaErr : String("Incomplete download"));
   espOtaDone = true;
   espOtaOk = (espOtaPhase == 3);
   if(espOtaOk){
@@ -1197,12 +1293,13 @@ static void espOtaDownloadTask(void* param){
   } else {
     if(espOtaErr.length() == 0) espOtaErr = "Incomplete download";
     espOtaDlState = 3;
-    vTaskDelete(NULL);
   }
+  }
+  vTaskDelete(NULL);
 }
 
 void handleEspUpdateFromUrl(){
-  if(espOtaDlState == 1){ server.send(409, "application/json", "{\"ok\":false,\"message\":\"Update already in progress\"}"); return; }
+  if(espOtaDlState == 1 || espOtaUploadActive){ server.send(409, "application/json", "{\"ok\":false,\"message\":\"Update already in progress\"}"); return; }
   String url = server.arg("url");
   if(url.length() == 0){ server.send(400, "application/json", "{\"ok\":false,\"message\":\"Missing url\"}"); return; }
   DBG_OUTPUT_PORT.println("ESP OTA from URL: " + url);
@@ -1324,7 +1421,7 @@ void handleSdCardList() {
   while(sdFile && count < 200){
     if (output != "[") output += ',';
     output += "\"";
-    output += String(sdFile.name());
+    output += jsonEscape(String(sdFile.name())); // a '"' in a name broke the list for everyone
     output += "\"";
     sdFile = root.openNextFile();
 
@@ -1361,7 +1458,7 @@ void handleFileList() {
     output += "{\"type\":\"";
     output += file.isDirectory()?"dir":"file";
     output += "\",\"name\":\"";
-    output += name;
+    output += jsonEscape(name); // a '"' in a name broke the list for everyone
     output += "\",\"size\":";
     output += String((unsigned long)file.size());
     output += "}";
@@ -1464,7 +1561,9 @@ static void initUART(bool reinit = false)
 #endif
   // uart_set_pin(port, tx_io, rx_io, ...) — the configured pins are used
   // directly (a board preset in the UI fills them; Wemos = TX3/RX1)
-  if (reinit) {
+  // The serial console's CAN switch deletes the driver: then a re-init must
+  // install it again, or every UART read and write fails until a reboot
+  if (reinit && uart_is_driver_installed(INVERTER_PORT)) {
     // Just move the pins — no need to delete/reinstall driver
     uart_set_pin(INVERTER_PORT, uartTxPin, uartRxPin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     DBG_OUTPUT_PORT.printf("UART: TX=%d RX=%d\n", uartTxPin, uartRxPin);
@@ -1488,6 +1587,20 @@ static void initUART(bool reinit = false)
 
 // Returns whether the inverter echoed cmd back, i.e. it is listening at this
 // baud, even when the command itself then prints nothing
+static bool sendCommand(String cmd);
+// The stream and MQTT read the UART with no browser around to run /cmd's
+// wrong-baud recovery: no echo and no reply at the fast rate means the
+// inverter rebooted back to 115200 underneath us, so follow it down
+// (a browser's next json renegotiates the fast rate)
+static void uartFollowInverterReboot(bool echoed, const String& out)
+{
+  if (fastUart && !echoed && out.length() == 0) {
+    uart_set_baudrate(INVERTER_PORT, 115200);
+    fastUart = false;
+    DBG_OUTPUT_PORT.println("UART: no reply at fast baud, back to 115200");
+  }
+}
+
 static bool sendCommand(String cmd)
 {
   DBG_OUTPUT_PORT.println("Sending '" + cmd + "' to inverter");
@@ -1548,6 +1661,7 @@ static void handleCommand() {
     handleCanCommand(commandToRun());
     return;
   }
+  if (uartFwBusy()) { server.send(409, "text/plain", "Inverter firmware update in progress"); return; }
 
   String cmd = commandToRun();
 
@@ -1704,7 +1818,7 @@ static String canLookupEnum(const String& unitStr, uint32_t value) {
 
 // Extract a parameter's unit string from the cached JSON
 static String canGetParamUnit(const String& name) {
-  int entry = canParamJson.indexOf("\"" + name + "\"");
+  int entry = canFindParamEntry(name);
   if (entry < 0) return "";
   // Bound the search to this entry's object — otherwise a param without a
   // unit silently returns the NEXT param's unit (bogus enum decodes)
@@ -1728,9 +1842,12 @@ static String canExecuteCommand(const String& cmdStr, int repeat) {
     return "update in progress";
   }
 
-  // Auto-download parameter cache on first json call
-  if (!canParamCacheLoaded) {
-    canDownloadParamCache();
+  // Auto-download parameter cache on first json call. An offline node fails
+  // all 3 attempts (~450 ms with the web server blocked), and the SSE stream
+  // calls this every 100 ms: retry at most every 10 s
+  if (!canParamCacheLoaded && (!canCacheAttemptMs || millis() - canCacheAttemptMs > 10000)) {
+    if (!canDownloadParamCache()) canCacheAttemptMs = millis() | 1;
+    else canCacheAttemptMs = 0;
   }
 
   // Handle "json" — full parameter dump: cached metadata + live SDO values
@@ -2028,7 +2145,10 @@ static void canFwFail(File& file, const String& why)
   DBG_OUTPUT_PORT.println("CAN fwupdate: " + canFwMsg);
 }
 
-static void canFwUpdateTask(void* arg)
+// The update itself returns normally, so its File and Strings are destroyed;
+// the task wrapper then deletes itself (deleting the task from inside, with
+// live locals, leaked them on every failed update)
+static void canFwUpdateRun()
 {
   const size_t PAGE_SIZE = 1024;
   twai_message_t frame;
@@ -2038,7 +2158,6 @@ static void canFwUpdateTask(void* arg)
     canFwMsg = "Failed to open firmware file";
     canFwState = CANFW_ERROR;
     if (file) file.close();
-    vTaskDelete(NULL);
     return;
   }
   size_t fileSize = file.size();
@@ -2062,7 +2181,7 @@ static void canFwUpdateTask(void* arg)
     }
     delay(1);
   }
-  if (!gotMagic) { canFwFail(file, "No bootloader magic (reset or power-cycle the device)"); vTaskDelete(NULL); return; }
+  if (!gotMagic) { canFwFail(file, "No bootloader magic (reset or power-cycle the device)"); return; }
 
   // Reflect the device ID back to enter update mode
   uint8_t id[4] = {frame.data[4], frame.data[5], frame.data[6], frame.data[7]};
@@ -2071,13 +2190,13 @@ static void canFwUpdateTask(void* arg)
   if (oldBootloader) delay(100); // bootloader with timing quirk
 
   if (!canWaitBootFrame(&frame, 5000) || frame.data[0] != 'S') {
-    canFwFail(file, "Bootloader did not request size"); vTaskDelete(NULL); return;
+    canFwFail(file, "Bootloader did not request size"); return;
   }
   uint8_t pageCount = pages;
   canDriverSend(CAN_BOOTLOADER_CMD, &pageCount, 1);
 
   if (!canWaitBootFrame(&frame, 15000) || frame.data[0] != 'P') {
-    canFwFail(file, "Bootloader did not request data"); vTaskDelete(NULL); return;
+    canFwFail(file, "Bootloader did not request data"); return;
   }
 
   canFwState = CANFW_FLASHING;
@@ -2128,14 +2247,12 @@ static void canFwUpdateTask(void* arg)
 
       if (fail.length()) {
         canFwFail(file, "Page " + String(page) + ": " + fail);
-        vTaskDelete(NULL);
         return;
       }
     }
 
     if (!pageDone) {
       canFwFail(file, "Page " + String(page) + " failed after retries");
-      vTaskDelete(NULL);
       return;
     }
   }
@@ -2145,6 +2262,11 @@ static void canFwUpdateTask(void* arg)
   canFwMsg = "Update complete";
   canFwState = CANFW_DONE;
   DBG_OUTPUT_PORT.println("CAN fwupdate: done");
+}
+static void canFwUpdateTask(void* arg)
+{
+  (void)arg;
+  canFwUpdateRun();
   vTaskDelete(NULL);
 }
 
@@ -2256,6 +2378,11 @@ static void handleUpdate()
 
   // Timeout/retry helper macro for bootloader handshake loops
   #define HANDSHAKE_TIMEOUT 100  // ~10 seconds (100 * 100ms)
+
+  // Hold the UART for the update; any early return (a failure) releases it,
+  // and only a step the browser will follow with the next page keeps it
+  struct UartFwHold { bool keep = false; ~UartFwHold() { if (!keep) uartFwActive = false; } } hold;
+  uartFwActive = true; uartFwLastMs = millis();
 
   if (step == -1)
   {
@@ -2381,6 +2508,8 @@ static void handleUpdate()
       }
     }
   }
+  hold.keep = (message == "reset" || message == "Page write success");
+  if (hold.keep) uartFwLastMs = millis();
   server.send(200, "text/json", "{ \"message\": \"" + message + "\", \"pages\": " + pages + " }");
   file.close();
 }
@@ -2455,16 +2584,15 @@ static String readSavedCanNodes()
 }
 
 
+// Written to a temporary file and swapped in only once it's complete: opening
+// settings.json for writing truncates it, so a write cut short (full SPIFFS,
+// no heap for printf) used to leave it empty or half-written, and a half file
+// was then mirrored over the good NVS copy
 static void saveSettings(const String& canNodesJson)
 {
-  File f = SPIFFS.open("/settings.json", "w");
+  File f = SPIFFS.open(SETTINGS_TMP, "w");
   if (f) {
-    if (!settingsConfigured) {
-      settingsConfigured = true;
-      Preferences p;
-      if (p.begin("oisetup", false)) { p.remove("fresh"); p.end(); }
-    }
-    f.printf("{\"dev_name\":\"%s\",\"txrx_swapped\":%s,\"uart_rx_pin\":%d,\"uart_tx_pin\":%d,\"ap_fallback\":%s,\"sd_enabled\":%s,\"can_mode\":%s,\"can_node_id\":%d,\"can_speed\":%d,\"can_rx_pin\":%d,\"can_tx_pin\":%d,\"can_pwr_pin\":%d,\"can_pwr_inv\":%s,\"can_en_pin\":%d,\"can_en_inv\":%s,\"can_led_pin\":%d,\"can_led_inv\":%s,\"can_nodes\":%s,\"serial_console\":%s%s}",
+    size_t written = f.printf("{\"dev_name\":\"%s\",\"txrx_swapped\":%s,\"uart_rx_pin\":%d,\"uart_tx_pin\":%d,\"ap_fallback\":%s,\"sd_enabled\":%s,\"can_mode\":%s,\"can_node_id\":%d,\"can_speed\":%d,\"can_rx_pin\":%d,\"can_tx_pin\":%d,\"can_pwr_pin\":%d,\"can_pwr_inv\":%s,\"can_en_pin\":%d,\"can_en_inv\":%s,\"can_led_pin\":%d,\"can_led_inv\":%s,\"can_nodes\":%s,\"serial_console\":%s%s}",
              jsonEscape(deviceName).c_str(),
              txrxSwapped ? "true" : "false",
              uartRxPin, uartTxPin,
@@ -2478,7 +2606,28 @@ static void saveSettings(const String& canNodesJson)
              canNodesJson.c_str(), serialConsoleEnabled ? "true" : "false",
              mqttPublisher.settingsFields().c_str());
     f.close();
+    // printf returns the bytes written; a short write still ends mid-object
+    bool complete = written > 0;
+    if (complete) {
+      File t = SPIFFS.open(SETTINGS_TMP, "r");
+      complete = t && t.size() == written && t.seek(written - 1) && t.read() == '}';
+      if (t) t.close();
+    }
+    if (!complete) {
+      SPIFFS.remove(SETTINGS_TMP);
+      DBG_OUTPUT_PORT.println("Settings: save failed (filesystem full?), kept the previous settings");
+      return;
+    }
+    // SPIFFS can't rename over an existing file. A power loss between these
+    // two leaves no settings.json, and the next boot restores the NVS copy
+    SPIFFS.remove("/settings.json");
+    if (!SPIFFS.rename(SETTINGS_TMP, "/settings.json")) return;
     cfgMirrorSave("/settings.json");
+    if (!settingsConfigured) {
+      settingsConfigured = true;
+      Preferences p;
+      if (p.begin("oisetup", false)) { p.remove("fresh"); p.end(); }
+    }
   }
 }
 
@@ -2566,13 +2715,14 @@ static void loadSettings()
       if (canSpeed < 0 || canSpeed > 2) canSpeed = 2;
       // Same GPIO checks as handleSettings: a corrupt or hand-edited file
       // must not configure a nonexistent pin at every boot
-      uartRxPin = weblogic::sanitizePin(uartRxPin, INVERTER_RX);
-      uartTxPin = weblogic::sanitizePin(uartTxPin, INVERTER_TX);
-      canRxPin = weblogic::sanitizePin(canRxPin, CAN_RX_PIN);
-      canTxPin = weblogic::sanitizePin(canTxPin, CAN_TX_PIN);
-      canPwrPin = weblogic::sanitizePin(canPwrPin, -1, true);
-      canEnPin  = weblogic::sanitizePin(canEnPin, -1, true);
-      canLedPin = weblogic::sanitizePin(canLedPin, -1, true);
+      // Also rescues a board that saved a flash pin before this check existed
+      uartRxPin = boardPin(uartRxPin, INVERTER_RX, false);
+      uartTxPin = boardPin(uartTxPin, INVERTER_TX, true);
+      canRxPin = boardPin(canRxPin, CAN_RX_PIN, false);
+      canTxPin = boardPin(canTxPin, CAN_TX_PIN, true);
+      canPwrPin = boardPin(canPwrPin, -1, true, true);
+      canEnPin  = boardPin(canEnPin, -1, true, true);
+      canLedPin = boardPin(canLedPin, -1, true, true);
     }
   }
 }
@@ -2642,8 +2792,8 @@ static void handleSettings()
     // UART pins ride along on the interface save so a single Save applies them
     if (server.hasArg("uart_rx_pin")) uartRxPin = server.arg("uart_rx_pin").toInt();
     if (server.hasArg("uart_tx_pin")) uartTxPin = server.arg("uart_tx_pin").toInt();
-    uartRxPin = weblogic::sanitizePin(uartRxPin, INVERTER_RX);
-    uartTxPin = weblogic::sanitizePin(uartTxPin, INVERTER_TX);
+    uartRxPin = boardPin(uartRxPin, INVERTER_RX, false);
+    uartTxPin = boardPin(uartTxPin, INVERTER_TX, true);
     // Optional transceiver enable pins: blank/absent → -1 (unused)
     if (server.hasArg("can_pwr_pin")) { String v = server.arg("can_pwr_pin"); canPwrPin = v.length() ? v.toInt() : -1; }
     if (server.hasArg("can_pwr_inv")) canPwrInv = (server.arg("can_pwr_inv") == "1");
@@ -2653,11 +2803,11 @@ static void handleSettings()
     if (server.hasArg("can_led_inv")) canLedInv = (server.arg("can_led_inv") == "1");
     // Validate GPIO numbers — garbage would persist and silently kill CAN
     // mode at every boot until the settings file is fixed
-    canRxPin = weblogic::sanitizePin(canRxPin, CAN_RX_PIN);
-    canTxPin = weblogic::sanitizePin(canTxPin, CAN_TX_PIN);
-    canPwrPin = weblogic::sanitizePin(canPwrPin, -1, true);
-    canEnPin  = weblogic::sanitizePin(canEnPin, -1, true);
-    canLedPin = weblogic::sanitizePin(canLedPin, -1, true);
+    canRxPin = boardPin(canRxPin, CAN_RX_PIN, false);
+    canTxPin = boardPin(canTxPin, CAN_TX_PIN, true);
+    canPwrPin = boardPin(canPwrPin, -1, true, true);
+    canEnPin  = boardPin(canEnPin, -1, true, true);
+    canLedPin = boardPin(canLedPin, -1, true, true);
     if (canLedPin >= 0 && (canLedPin == canRxPin || canLedPin == canTxPin || canLedPin == canPwrPin || canLedPin == canEnPin)) canLedPin = -1;
     if (canNodeId < CAN_NODE_ID_MIN) canNodeId = CAN_NODE_ID_MIN;
     if (canNodeId > CAN_NODE_ID_MAX) canNodeId = CAN_NODE_ID_MAX;
@@ -2675,7 +2825,7 @@ static void handleSettings()
       canDriverStop();
       applyCanEnablePins(); // power/wake the transceiver before bringing up TWAI
       canDriverInitForDevice(canNodeId, speed, canTxPin, canRxPin);
-      canParamCacheLoaded = false;
+      canParamCacheLoaded = false; canCacheAttemptMs = 0;
       canParamJson = "";
     } else {
       canDriverStop();
@@ -2922,9 +3072,11 @@ static void sseTick()
   // One plain 'get' transaction on the UART — loop() runs this and the web
   // server sequentially, so it never races a /cmd request. Baud negotiation
   // stays handleCommand's job; the regular json poll keeps it settled.
-  sendCommand("get " + sseNames);
+  if (uartFwBusy()) return; // the bootloader owns the UART
+  bool echoed = sendCommand("get " + sseNames);
   InverterUartPort port;
   String out = weblogic::readReply(port, 0, UART_TIMEOUT, UART_IDLE_TIMEOUT);
+  uartFollowInverterReboot(echoed, out);
   if (out.length() == 0) return; // silent inverter — skip the frame, keep the stream
   out.replace('\r', ' ');
   out.replace('\n', ' ');
@@ -3246,6 +3398,7 @@ static void authRecoveryTick()
 // Replaces HTTPUpdateServer (whose own handlers would bypass the router):
 // the bare upload form for a device whose filesystem has no UI yet. Admin.
 static bool plainOtaOk = false;
+static bool plainOtaBegun = false; // this upload called Update.begin and hasn't closed it
 static void handlePlainUpdatePage()
 {
   server.send(200, "text/html",
@@ -3259,20 +3412,32 @@ static void handlePlainUpdateUpload()
 {
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
-    plainOtaOk = up.name == "filesystem" ? Update.begin(SPIFFS.totalBytes(), U_SPIFFS)
+    // Another update owns Update: leave it alone (no begin, and no abort later)
+    plainOtaBegun = false;
+    if (espOtaDlState == 1 || espOtaUploadActive) { plainOtaOk = false; return; }
+    // The filesystem image fills the whole partition, which is larger than
+    // SPIFFS.totalBytes() (its usable space; 0 when it didn't mount)
+    plainOtaOk = up.name == "filesystem" ? Update.begin(UPDATE_SIZE_UNKNOWN, U_SPIFFS)
                                          : Update.begin((ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000, U_FLASH);
+    plainOtaBegun = plainOtaOk;
   } else if (up.status == UPLOAD_FILE_WRITE && plainOtaOk) {
     if (Update.write(up.buf, up.currentSize) != up.currentSize) plainOtaOk = false;
   } else if (up.status == UPLOAD_FILE_END && plainOtaOk) {
     plainOtaOk = Update.end(true);
-  } else if (up.status == UPLOAD_FILE_ABORTED) {
-    Update.abort();
+    plainOtaBegun = false;
+  } else if ((up.status == UPLOAD_FILE_ABORTED || up.status == UPLOAD_FILE_END) && plainOtaBegun) {
+    Update.abort(); // aborted, or a failed write left Update open
+    plainOtaBegun = false;
     plainOtaOk = false;
   }
 }
 static void handlePlainUpdateDone()
 {
-  if (!plainOtaOk) { server.send(200, "text/html", String("Update error: ") + Update.errorString()); return; }
+  if (!plainOtaOk) {
+    server.send(200, "text/html", (espOtaDlState == 1 || espOtaUploadActive) ? String("Update error: another update is in progress")
+                                                                             : String("Update error: ") + Update.errorString());
+    return;
+  }
   server.send(200, "text/html", "<META http-equiv=\"refresh\" content=\"15;URL=/\">Update Success! Rebooting...");
   delay(100);
   ESP.restart();
@@ -3476,11 +3641,14 @@ static void mqttTick()
         else if (!isnan(val)) mqttValues.push_back({ batch[0], String(val, 2) });
       }
     }
+  } else if (uartFwBusy()) {
+    abandon = true; // the bootloader owns the UART
   } else {
     // One plain 'get' transaction, like the SSE stream's
-    sendCommand("get " + mqttlogic::joinNames(batch));
+    bool echoed = sendCommand("get " + mqttlogic::joinNames(batch));
     InverterUartPort port;
     String out = weblogic::readReply(port, 0, UART_TIMEOUT, UART_IDLE_TIMEOUT);
+    uartFollowInverterReboot(echoed, out);
     mqttlogic::MatchResult m = mqttlogic::matchUartReply(batch, out);
     if (!m.aligned) mqttReadError = out.length() ? "could not read values: reply didn't match the request"
                                                  : "could not read values: no reply from the inverter";
@@ -3695,6 +3863,7 @@ void setup(void){
   route("/reboot", weblogic::M_ANY, [](){ server.send(200, "text/plain", "Rebooting..."); ESP.restart(); });
   route("/reset-inverter", weblogic::M_ANY, [](){
     if (canFwBusy()) { server.send(409, "text/plain", "CAN firmware update in progress"); return; }
+    if (!canMode && uartFwBusy()) { server.send(409, "text/plain", "Inverter firmware update in progress"); return; }
     server.send(200, "text/plain", "Inverter reset sent");
     if (canMode) {
       // SDO reset command (same as the firmware update flow uses)
@@ -3804,6 +3973,8 @@ void setup(void){
     // ?reset=1: reset the device and capture all frames seen on the bus for 8s
     // (diagnoses whether a CAN bootloader announces itself after reset)
     if (server.hasArg("reset")) {
+      // In UART mode the CAN pins may be wired to something else: don't drive them
+      if (!canMode) { server.send(400, "text/json", "{\"error\":\"CAN mode not enabled\"}"); return; }
       CanSpeed speed = (canSpeed == 0) ? CAN_125K : (canSpeed == 1) ? CAN_250K : CAN_500K;
       canDriverInitAcceptAll(speed, canTxPin, canRxPin); // see ALL bus traffic
       twai_message_t frame;
@@ -3866,11 +4037,14 @@ void setup(void){
       if (canNodeId < CAN_NODE_ID_MIN) canNodeId = CAN_NODE_ID_MIN;
       if (canNodeId > CAN_NODE_ID_MAX) canNodeId = CAN_NODE_ID_MAX;
       // Clear parameter cache so it reloads for the new device
-      canParamCacheLoaded = false;
+      canParamCacheLoaded = false; canCacheAttemptMs = 0;
       canParamJson = "";
-      // Switch to device-specific filter
-      CanSpeed speed = (canSpeed == 0) ? CAN_125K : (canSpeed == 1) ? CAN_250K : CAN_500K;
-      canDriverInitForDevice(canNodeId, speed, canTxPin, canRxPin);
+      // Switch to device-specific filter (in UART mode just remember the node:
+      // starting TWAI would drive CAN pins that may be wired to something else)
+      if (canMode) {
+        CanSpeed speed = (canSpeed == 0) ? CAN_125K : (canSpeed == 1) ? CAN_250K : CAN_500K;
+        canDriverInitForDevice(canNodeId, speed, canTxPin, canRxPin);
+      }
       // Persist the selection for settings saves within this boot. Note: a
       // node flagged "default" in the saved node list still wins at the next
       // boot — the star in the UI is the boot-time choice, this is the
@@ -3902,6 +4076,7 @@ void setup(void){
 void binaryLoggingStart()
 {
   if (binaryLoggingFault) return; // explicit confirmed stop/recovery required
+  if (uartFwBusy()) return;       // the bootloader owns the UART
   if(createNextSDFile())
   {
     sendCommand(""); //flush out buffer in case just had power up

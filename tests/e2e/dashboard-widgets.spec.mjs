@@ -92,4 +92,27 @@ test.describe('Dashboard widgets', () => {
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(1);
   });
+
+  test('a terminal tile on a gauge page leaves the json poll paused for the gauge stream', async ({ page, mock }) => {
+    await mock.putFile('gauges.json', { v: 4, dashboard: 9, pages: [
+      { id: 9, name: 'Dashboard', items: [{ id: 11, type: 'status', x: 0, y: 0, w: 6, h: 3 }] },
+      { id: 1, name: 'Main', items: [
+        { id: 1, name: 'udc', type: 'radial', min: 0, max: 500, x: 0, y: 0, w: 3, h: 3 },
+        { id: 2, type: 'terminal', x: 3, y: 0, w: 6, h: 3 },
+      ] },
+    ] });
+    await openApp(page, mock);
+    await gotoTab(page, 'Gauges');
+    await expect(page.locator('#gauges .svg-gauge .g-val').first()).toHaveText(/\d/);
+    const input = page.locator('#gauges .wt-terminal input[type="text"], #gauges .wt-terminal input:not([type])').first();
+    await input.fill('get udc');
+    await input.press('Enter');
+    await expect(page.locator('#gauges .wt-terminal')).toContainText(/> get udc\s+\d/);
+    // The tile releasing its own pause must not resume the json poll, which
+    // would compete with the gauge stream for the one UART
+    let jsonPolls = 0;
+    page.on('request', r => { if (/[?&]cmd=json(&|$)/.test(r.url())) jsonPolls++; });
+    await page.waitForTimeout(4000); // longer than the 3 s poll
+    expect(jsonPolls).toBe(0);
+  });
 });

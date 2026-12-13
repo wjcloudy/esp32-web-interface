@@ -379,6 +379,10 @@ const initialState = {
   navbarBig: true,
   fps: 0,
   rightPanelOpen: true,
+  // Paused json poll: who holds the pause (logger, plot, gauges, a terminal
+  // tile, an update...). One owner releasing must not resume the poll another
+  // still needs paused, so the poll runs only when no owner is left
+  pollOwners: {},
   logging: false,
   cmdBusy: false, // a terminal command is in flight (drives the CMD badge)
   canMode: false,
@@ -560,8 +564,13 @@ function reducer(state, action) {
       return { ...state, showFavoritesOnly: !state.showFavoritesOnly };
     case 'TOGGLE_RIGHT_PANEL':
       return { ...state, rightPanelOpen: !state.rightPanelOpen };
-    case 'SET_LOGGING':
-      return { ...state, logging: action.payload };
+    case 'SET_LOGGING': {
+      const owner = action.owner || 'app';
+      if (!!state.pollOwners[owner] === !!action.payload) return state;
+      const pollOwners = { ...state.pollOwners };
+      if (action.payload) pollOwners[owner] = true; else delete pollOwners[owner];
+      return { ...state, pollOwners, logging: Object.keys(pollOwners).length > 0 };
+    }
     case 'SET_CMD_BUSY':
       return { ...state, cmdBusy: action.payload };
     case 'SET_MESSAGES':
@@ -885,7 +894,8 @@ const Navbar = () => {
             <select value=${state.canActiveNodeId} disabled=${!can('operator')} onchange=${e => {
               const id = parseInt(e.target.value);
               dispatch({ type: 'SET_CAN_NODE', payload: id });
-              fetch('/set-can-node?id=' + id);
+              fetch('/set-can-node?id=' + id).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); })
+                .catch(e => showToast("Couldn't switch the CAN device: " + e.message, 'error'));
             }}
               style="width:100%;font-size:.7rem;padding:4px 6px">
               ${state.canNodes.length > 0
@@ -1057,7 +1067,8 @@ const Parameters = () => {
       if (!r.ok) { alert('Failed to fetch parameter set'); return; }
       const params = await r.json();
       // Save subscription token
-      const subsJS = "subscription = { 'timestamp': '" + Date.now() + "', 'token': '" + subToken.trim() + "' };";
+      // As data, not pasted into the source: a quote or backslash in the token broke the file
+      const subsJS = 'subscription = ' + JSON.stringify({ timestamp: String(Date.now()), token: subToken.trim() }) + ';';
       const blob = new Blob([subsJS], { type: 'text/javascript' });
       const fd = new FormData();
       fd.append('updatefile', blob, 'subscription.js');
@@ -1285,7 +1296,7 @@ const Parameters = () => {
         <div class="collapsible-actions ${actionsOpen ? 'open' : ''}">
         <h3 class="underline">Save & Load</h3>
         <${Gate} need="operator">
-        <button onclick=${() => api.getText('save').then(r => alert(r || 'Parameters saved'))}><${Icon} n="save" />Save parameters to flash</button>
+        <button onclick=${() => api.getText('save').then(r => alert(r || 'Parameters saved')).catch(e => alert('Save failed: ' + e.message))}><${Icon} n="save" />Save parameters to flash</button>
         <button onclick=${() => api.getText('load')}><${Icon} n="undo" />Restore parameters from flash</button>
         </${Gate}>
         <a download="params.json" href=${paramsHref}><button><${Icon} n="download" />Download parameters file</button></a>
@@ -1629,14 +1640,14 @@ const SpotValues = () => {
   // High-perf fetch loop when in favorites-only mode
   useEffect(() => {
     if (!showFavs || !fastModeOk) {
-      dispatch({ type: 'SET_LOGGING', payload: false });
+      dispatch({ type: 'SET_LOGGING', payload: false, owner: 'spot' });
       setFastVals({});
       return;
     }
     const names = state.spotFavorites.slice(); // freeze this loop's list
     if (names.length === 0) return;
 
-    dispatch({ type: 'SET_LOGGING', payload: true });
+    dispatch({ type: 'SET_LOGGING', payload: true, owner: 'spot' });
     setFastVals({}); // drop values from a previous favourites list immediately
     let active = true;
     const interval = 100;
@@ -1666,7 +1677,7 @@ const SpotValues = () => {
     fetchRef.current = setTimeout(fetchLoop, 0);
     return () => {
       active = false;
-      dispatch({ type: 'SET_LOGGING', payload: false });
+      dispatch({ type: 'SET_LOGGING', payload: false, owner: 'spot' });
       if (fetchRef.current) { clearTimeout(fetchRef.current); fetchRef.current = null; }
     };
   }, [showFavs, state.spotFavorites, fastModeOk]);
@@ -2042,7 +2053,7 @@ const Update = () => {
     setUpdating(true); setProgress(0); setUpdateMsg('Backing up your layouts...');
     if (await stashFilesForUpdate() < 0 && !confirm('Could not back up your layouts in this browser (storage full or blocked). Continue anyway? Export them first if you want to keep them.')) { setUpdating(false); return; }
     setUpdateMsg('Device is downloading ' + name + ' — do not power off.');
-    dispatch({ type: 'SET_LOGGING', payload: true });
+    dispatch({ type: 'SET_LOGGING', payload: true, owner: 'update' });
     try {
       const r = await fetch('/espupdate-url', {
         method: 'POST',
@@ -2075,7 +2086,7 @@ const Update = () => {
     } catch (e) {
       setUpdateMsg('Error: ' + e.message);
       setUpdating(false);
-      dispatch({ type: 'SET_LOGGING', payload: false });
+      dispatch({ type: 'SET_LOGGING', payload: false, owner: 'update' });
     }
   };
 
@@ -2085,7 +2096,7 @@ const Update = () => {
     if (!file.name.endsWith('.bin')) { alert('Use .bin file'); return; }
     setUpdating(true); setProgress(0); setUpdateMsg('Uploading...');
     // Pause json polling — its UART/CAN traffic would corrupt the bootloader transfer
-    dispatch({ type: 'SET_LOGGING', payload: true });
+    dispatch({ type: 'SET_LOGGING', payload: true, owner: 'update' });
     try {
       const fd = new FormData();
       fd.append('update-firmware-file', file);
@@ -2093,7 +2104,7 @@ const Update = () => {
     } catch (e) {
       // Failed upload must release the polling pause or the whole app stalls
       setUpdateMsg('Error: upload failed — ' + e.message);
-      dispatch({ type: 'SET_LOGGING', payload: false });
+      dispatch({ type: 'SET_LOGGING', payload: false, owner: 'update' });
       setTimeout(() => setUpdating(false), 4000);
       return;
     }
@@ -2110,7 +2121,7 @@ const Update = () => {
         setUpdateMsg('Error: ' + e.message);
       }
       setTimeout(() => setUpdating(false), 3000);
-      dispatch({ type: 'SET_LOGGING', payload: false });
+      dispatch({ type: 'SET_LOGGING', payload: false, owner: 'update' });
       return;
     }
 
@@ -2124,12 +2135,12 @@ const Update = () => {
         else {
           setUpdateMsg('Update Done!');
           api.deleteFile('/' + file.name);
-          dispatch({ type: 'SET_LOGGING', payload: false });
+          dispatch({ type: 'SET_LOGGING', payload: false, owner: 'update' });
           setTimeout(() => setUpdating(false), 3000);
         }
       } catch (e) {
         setUpdateMsg('Error: ' + e.message);
-        dispatch({ type: 'SET_LOGGING', payload: false });
+        dispatch({ type: 'SET_LOGGING', payload: false, owner: 'update' });
       }
     };
     doStep(-1);
@@ -2162,7 +2173,7 @@ const Update = () => {
       setOtaMsg('Flashing...');
       setUpdating(true); setProgress(0); setUpdateMsg('Installing...');
       // Pause json polling — its UART/CAN traffic would corrupt the bootloader transfer
-      dispatch({ type: 'SET_LOGGING', payload: true });
+      dispatch({ type: 'SET_LOGGING', payload: true, owner: 'update' });
 
       if (state.canMode) {
         try {
@@ -2173,7 +2184,7 @@ const Update = () => {
           setUpdateMsg('Error: ' + e.message);
         }
         setTimeout(() => setUpdating(false), 3000);
-        dispatch({ type: 'SET_LOGGING', payload: false });
+        dispatch({ type: 'SET_LOGGING', payload: false, owner: 'update' });
         return;
       }
 
@@ -2186,16 +2197,16 @@ const Update = () => {
           else {
             setUpdateMsg('Done!');
             api.deleteFile('/stm32.bin');
-            dispatch({ type: 'SET_LOGGING', payload: false });
+            dispatch({ type: 'SET_LOGGING', payload: false, owner: 'update' });
             setTimeout(() => setUpdating(false), 3000);
           }
         } catch (e) {
           setUpdateMsg('Error: ' + e.message);
-          dispatch({ type: 'SET_LOGGING', payload: false });
+          dispatch({ type: 'SET_LOGGING', payload: false, owner: 'update' });
         }
       };
       doStep(-1);
-    } catch (e) { setOtaMsg('Error: ' + e.message); dispatch({ type: 'SET_LOGGING', payload: false }); }
+    } catch (e) { setOtaMsg('Error: ' + e.message); dispatch({ type: 'SET_LOGGING', payload: false, owner: 'update' }); }
   };
 
   const uploadWebFile = async () => {
@@ -2248,7 +2259,7 @@ const Update = () => {
     setUpdating(true); setProgress(0); setUpdateMsg('Backing up your layouts...');
     if (await stashFilesForUpdate() < 0 && !confirm('Could not back up your layouts in this browser (storage full or blocked). Continue anyway? Export them first if you want to keep them.')) { setUpdating(false); return; }
     setUpdateMsg('Uploading OTA image...');
-    dispatch({ type: 'SET_LOGGING', payload: true }); // pause polling so it doesn't compete with the upload
+    dispatch({ type: 'SET_LOGGING', payload: true, owner: 'update' }); // pause polling so it doesn't compete with the upload
     try {
       await flashEsp(file);
       setProgress(100);
@@ -2256,7 +2267,7 @@ const Update = () => {
       setTimeout(() => location.reload(), 7000);
     } catch (e) {
       setUpdateMsg('Error: ' + e.message);
-      dispatch({ type: 'SET_LOGGING', payload: false });
+      dispatch({ type: 'SET_LOGGING', payload: false, owner: 'update' });
       setTimeout(() => setUpdating(false), 4000);
     }
   };
@@ -2504,9 +2515,9 @@ const Plot = () => {
   const fetchRef = useRef(null);
 
   useEffect(() => {
-    dispatch({ type: 'SET_LOGGING', payload: true });
+    dispatch({ type: 'SET_LOGGING', payload: true, owner: 'plot' });
     api.getJSON('json').then(json => dispatch({ type: 'SET_PARAMS', payload: json })).catch(() => {});
-    return () => dispatch({ type: 'SET_LOGGING', payload: false });
+    return () => dispatch({ type: 'SET_LOGGING', payload: false, owner: 'plot' });
   }, []);
 
   // Single combined fetch when plotting
@@ -2719,6 +2730,7 @@ const Logger = () => {
   const [logText, setLogText] = useState('');
   const textRef = useRef(null);
   const loggingRef = useRef(false);
+  const recording = !!state.pollOwners.logger;
 
   const spotNames = state.spotValues ? Object.keys(state.spotValues) : [];
   const updateItem = (i, field, value) => {
@@ -2727,12 +2739,16 @@ const Logger = () => {
     setLogItems(ni);
   };
 
-  // Logging loop
+  // Logging loop. Recording is the logger's own hold on the poll pause: other
+  // owners (a gauge page, the plot) pausing the poll mustn't start it
   useEffect(() => {
-    if (!state.logging) { loggingRef.current = false; return; }
+    if (!recording) { loggingRef.current = false; return; }
     const names = logItems.filter(i => i.name).map(i => i.name);
     if (names.length === 0) return;
 
+    // Per run: editing a field while recording restarts the loop on the new
+    // list, and the old loop must stop without ending the recording
+    let active = true;
     loggingRef.current = true;
     const maxLines = Math.min(5000, Math.max(50, parseInt(samples) || 500));
     let errs = 0; // consecutive failures — tolerate blips, stop when persistent
@@ -2742,14 +2758,14 @@ const Logger = () => {
     const MIN_PERIOD_MS = 50;
     const pause = ms => new Promise(r => setTimeout(r, ms));
     (async function loop() {
-      while (loggingRef.current) {
+      while (active && loggingRef.current) {
         const started = Date.now();
         try {
           // Chunked: long field lists exceed the inverter's 128-char UART
           // command buffer; garbled/mismatched replies throw instead of
           // silently shifting columns
           const out = await api.getValuesChunked(names);
-          if (!loggingRef.current) break;
+          if (!active || !loggingRef.current) break;
           errs = 0;
           const line = names.map(n => out[n]).join('\t');
           setLogText(prev => {
@@ -2767,29 +2783,31 @@ const Logger = () => {
           if (loggingRef.current) setLogText(p => p + 'Error: ' + e.message + ' — logging stopped\n');
           // Release the app-wide polling pause, or the whole UI stays stale
           // while the Recording pill misleadingly stays lit
-          dispatch({ type: 'SET_LOGGING', payload: false });
+          dispatch({ type: 'SET_LOGGING', payload: false, owner: 'logger' });
           break;
         }
         await pause(Math.max(0, MIN_PERIOD_MS - (Date.now() - started)));
       }
     })();
-    return () => { loggingRef.current = false; dispatch({ type: 'SET_LOGGING', payload: false }); };
-  }, [state.logging, logItems]);
+    return () => { active = false; };
+  }, [recording, logItems]);
+  // Leaving the tab ends the recording and releases the poll
+  useEffect(() => () => { loggingRef.current = false; dispatch({ type: 'SET_LOGGING', payload: false, owner: 'logger' }); }, []);
 
   const startLog = () => {
     const names = logItems.filter(i => i.name).map(i => i.name);
     if (names.length === 0) { alert('Add at least one field to log'); return; }
     setLogText(names.join('\t') + '\n');
-    dispatch({ type: 'SET_LOGGING', payload: true });
+    dispatch({ type: 'SET_LOGGING', payload: true, owner: 'logger' });
   };
 
-  const stopLog = () => dispatch({ type: 'SET_LOGGING', payload: false });
+  const stopLog = () => dispatch({ type: 'SET_LOGGING', payload: false, owner: 'logger' });
 
   return html`
     <div id="logger" class="tabdiv main-content" style="display:flex">
       <div class="main-right">
         <h3 class="underline">Actions</h3>
-        ${!state.logging ? html`<button onclick=${startLog}><${Icon} n="play" />Start logging</button>`
+        ${!recording ? html`<button onclick=${startLog}><${Icon} n="play" />Start logging</button>`
           : html`<button onclick=${stopLog}><${Icon} n="stop" />Stop logging</button>`}
         <button onclick=${() => {
           const blob = new Blob([logText], { type: 'text/plain' });
@@ -2797,21 +2815,22 @@ const Logger = () => {
           a.href = URL.createObjectURL(blob);
           a.download = 'log_' + new Date().toISOString().slice(0,19).replace(/:/g,'-') + '.txt';
           a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 0); // or every export keeps its copy in memory
         }}><${Icon} n="download" />Save as...</button>
         <h3 class="underline">Configure Logger</h3>
         <label>Max lines kept: <input type="number" min="50" max="5000" value=${samples} oninput=${e => setSamples(e.target.value)} style="width:5em" /></label>
         ${logItems.map((item, i) => html`
           <div class="logger-field" key=${i} style="display:flex;gap:4px;align-items:center;margin-bottom:4px">
             <${FieldPicker} value=${item.name || ''} spotNames=${spotNames} onChange=${name => updateItem(i, 'name', name)} />
-            ${!state.logging && html`<span onclick=${() => setLogItems(logItems.filter((_, j) => j !== i))} style="cursor:pointer;color:var(--red);font-weight:700;font-size:.9rem;padding:0 4px;line-height:1">×</span>`}
+            ${!recording && html`<span onclick=${() => setLogItems(logItems.filter((_, j) => j !== i))} style="cursor:pointer;color:var(--red);font-weight:700;font-size:.9rem;padding:0 4px;line-height:1">×</span>`}
           </div>
         `)}
-        ${!state.logging && html`<button onclick=${() => setLogItems([...logItems, { name: '' }])}><${Icon} n="plus" />Add field to log</button>`}
+        ${!recording && html`<button onclick=${() => setLogItems([...logItems, { name: '' }])}><${Icon} n="plus" />Add field to log</button>`}
       </div>
       <div class="main-left">
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:.75rem">
           <h2 style="margin:0">Data Logger</h2>
-          ${state.logging && html`<span class="pill active"><span class="dot"></span>Recording</span>`}
+          ${recording && html`<span class="pill active"><span class="dot"></span>Recording</span>`}
         </div>
         <div class="dash-box compact">
           <textarea id="data-logger-text-area" rows="50" ref=${textRef} value=${logText} readonly></textarea>
@@ -3935,7 +3954,8 @@ const Settings = () => {
   const saveDevName = async () => {
     const name = devName.trim();
     try {
-      await fetch('/settings?dev_name=' + encodeURIComponent(name), { method: 'POST' });
+      const r = await fetch('/settings?dev_name=' + encodeURIComponent(name), { method: 'POST' });
+      if (!r.ok) throw new Error('HTTP ' + r.status); // a refusal (403) isn't a save
       dispatch({ type: 'SET_DEVICE_NAME', payload: name });
       setDevMsg('Saved');
       setTimeout(() => setDevMsg(''), 2500);
@@ -4126,12 +4146,13 @@ const Settings = () => {
                 params.set('can_led_pin', canLedPin); // blank = unused
                 params.set('can_led_inv', canLedInv ? '1' : '0');
                 params.set('can_nodes', JSON.stringify(state.canNodes));
-                await fetch('/settings?' + params.toString(), { method: 'POST' });
+                const r = await fetch('/settings?' + params.toString(), { method: 'POST' });
+                if (!r.ok) throw new Error(r.status === 409 ? 'a firmware update is running' : 'HTTP ' + r.status);
                 dispatch({ type: 'SET_CAN_CONFIG', payload: { canMode, canNodeId: bootNode } });
                 if (canMode) dispatch({ type: 'SET_CAN_NODE', payload: bootNode });
                 setSavedCan({ mode: canMode, speed: canSpeed, rx: canRxPin, tx: canTxPin, pwr: canPwrPin, pwrInv: canPwrInv, en: canEnPin, enInv: canEnInv, led: canLedPin, ledInv: canLedInv, uartRx: uartRxPin, uartTx: uartTxPin });
                 setTimeout(() => setSaving(false), 2000);
-              } catch (e) { setSaving(false); }
+              } catch (e) { setSaving(false); showToast("Couldn't save the interface settings: " + e.message, 'error'); }
             }} style="font-size:.75rem;padding:4px 14px;margin-left:auto;${canDirty ? 'border-color:var(--amber);color:var(--amber)' : ''}" disabled=${saving}><${Icon} n="save" />${saving ? 'Saving...' : 'Save'}</button>
           </div>
           ${canDirty && html`
@@ -4223,7 +4244,7 @@ const Settings = () => {
                   if (devices.length > 0) {
                     devices.forEach(d => dispatch({ type: 'ADD_CAN_NODE', payload: d }));
                     dispatch({ type: 'SET_CAN_NODE', payload: devices[0].nodeId });
-                    fetch('/set-can-node?id=' + devices[0].nodeId);
+                    fetch('/set-can-node?id=' + devices[0].nodeId).catch(() => {});
                   }
                   setScanState(devices.length ? 'Found ' + devices.length + ' device(s)' : 'No devices found');
                 } catch (e) {
@@ -4247,7 +4268,7 @@ const Settings = () => {
                 ${state.canNodes.map(n => html`
                   <div onclick=${() => {
                     dispatch({ type: 'SET_CAN_NODE', payload: n.nodeId });
-                    fetch('/set-can-node?id=' + n.nodeId);
+                    fetch('/set-can-node?id=' + n.nodeId).catch(() => {});
                   }} style="display:flex;align-items:center;gap:8px;padding:3px 6px;cursor:pointer;background:${n.nodeId === state.canActiveNodeId ? 'var(--accent-glow)' : 'var(--surface2)'};border-radius:var(--radius-xs);font-size:.75rem">
                     <span style="font-weight:600;min-width:60px">Node #${n.nodeId}${n.nodeId === state.canActiveNodeId ? ' ●' : ''}</span>
                     ${n.serial ? html`<span style="color:var(--text3);font-size:.7rem">s/n ${n.serial}</span>` : null}
@@ -5467,8 +5488,12 @@ const MessagesTile = ({ editing }) => {
 };
 
 // The command terminal
+let terminalTileSeq = 0;
 const TerminalTile = () => {
   const { dispatch } = useContext(Store);
+  // Its own hold on the poll pause: two terminal tiles, or one on a gauge page
+  // that streams, each release only their own
+  const termOwner = useMemo(() => 'terminal-' + (++terminalTileSeq), []);
   const [cmd, setCmd] = useState('');
   const [out, setOut] = useState('');
   const send = async () => {
@@ -5476,7 +5501,7 @@ const TerminalTile = () => {
     if (!c) return;
     setOut(o => o + '> ' + c + '\n'); // echo the outgoing command
     setCmd('');
-    dispatch({ type: 'SET_LOGGING', payload: true }); // pause the json poll so it can't contend for the single UART
+    dispatch({ type: 'SET_LOGGING', payload: true, owner: termOwner }); // pause the json poll so it can't contend for the single UART
     dispatch({ type: 'SET_CMD_BUSY', payload: true });
     try {
       // Generous timeout: a silent inverter returns empty in ~0.2s; this only
@@ -5488,7 +5513,7 @@ const TerminalTile = () => {
       const msg = (e && e.name === 'AbortError') ? 'timed out — no response' : (e.message || 'request failed');
       setOut(o => o + 'error: ' + msg + '\n');
     } finally {
-      dispatch({ type: 'SET_LOGGING', payload: false });
+      dispatch({ type: 'SET_LOGGING', payload: false, owner: termOwner });
       dispatch({ type: 'SET_CMD_BUSY', payload: false });
     }
   };
@@ -5638,8 +5663,13 @@ const CanSendTile = () => {
         <input type="text" value=${canData} oninput=${e => setCanData(e.target.value)} style="width:100%;font-size:.75rem;padding:4px 6px;font-family:var(--mono)" />
       </label>
       <button onclick=${async () => {
-        const r = await fetch('/can-send?canId=' + encodeURIComponent(canId) + '&data=' + encodeURIComponent(canData));
-        setResult(JSON.stringify(await r.json()));
+        try {
+          const r = await fetch('/can-send?canId=' + encodeURIComponent(canId) + '&data=' + encodeURIComponent(canData));
+          const text = await r.text();
+          let body = text;
+          try { body = JSON.stringify(JSON.parse(text)); } catch (e) { /* plain-text reply */ }
+          setResult(r.ok ? body : 'Error ' + r.status + (body ? ': ' + body : ''));
+        } catch (e) { setResult('Error: ' + e.message); }
       }} style="font-size:.75rem;padding:6px 14px;white-space:nowrap;width:auto"><${Icon} n="send" />Send</button>
     </div>
     </${Gate}>
@@ -6124,6 +6154,7 @@ const Gauges = ({ dash = false }) => {
     a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
     a.download = 'gauges-' + new Date(started).toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.csv';
     a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 0); // or every export keeps its copy in memory
   };
   // Full-screen mode: gauges only, all chrome hidden
   const [kiosk, setKiosk] = useState(false);
@@ -6271,7 +6302,12 @@ const Gauges = ({ dash = false }) => {
       // where the top and bottom bars leave too little height for it (the
       // Dashboard stacks there instead)
       if (rows > 0 && window.innerWidth >= 600 && (!stackRef.current || wideRows())) {
-        const availH = window.innerHeight - el.getBoundingClientRect().top - 8;
+        // From where the grid starts in the page, not on screen: once a
+        // Dashboard taller than the window is scrolled, its on-screen top is
+        // smaller (or negative) and the rows would jump to a larger size
+        let top = el.getBoundingClientRect().top + (window.scrollY || 0);
+        for (let a = el.parentElement; a; a = a.parentElement) top += a.scrollTop || 0;
+        const availH = window.innerHeight - top - 8;
         const capCell = (availH - MARGIN * (rows + 1)) / rows;
         // floor ~30px/cell on gauge pages; the Dashboard's panels need more
         // room, so on a short window its rows stop at 90px and it scrolls
@@ -6619,13 +6655,13 @@ const Gauges = ({ dash = false }) => {
           ...condNames,
         ].filter(Boolean))];
     if (names.length === 0) {
-      dispatch({ type: 'SET_LOGGING', payload: false });
+      dispatch({ type: 'SET_LOGGING', payload: false, owner: 'gauges' });
       return;
     }
     // Gauge pages pause the global json poll to give the stream the UART;
     // the Dashboard keeps it (link state, messages, everything else it
     // always showed) and streams its tiles alongside
-    if (!dash) dispatch({ type: 'SET_LOGGING', payload: true });
+    if (!dash) dispatch({ type: 'SET_LOGGING', payload: true, owner: 'gauges' });
     const wantNames = items.some(g => g.type === 'status');
     let active = true;
     let es = null; // EventSource when the firmware pushes values (SSE)
@@ -6729,7 +6765,7 @@ const Gauges = ({ dash = false }) => {
     return () => {
       active = false;
       if (es) { es.close(); es = null; }
-      dispatch({ type: 'SET_LOGGING', payload: false });
+      dispatch({ type: 'SET_LOGGING', payload: false, owner: 'gauges' });
       if (fetchRef.current) { clearTimeout(fetchRef.current); fetchRef.current = null; }
     };
   }, [items, configId, autoPage, state.canMode, pages.map(p => (p.cond && p.cond.name) || '').join()]);
@@ -7387,7 +7423,30 @@ const presetPins = (b, can) => [
   ...(can && b.en != null ? ['standby ' + b.en] : []),
   ...(can && b.led != null ? ['LED ' + b.led] : []),
 ].join(' · ');
-const SetupGuide = ({ info, onDone }) => {
+// The device's optional pin fields: a pin number, or null when unused
+const optPin = (v) => (typeof v === 'number' && v >= 0 ? v : null);
+// Scan results merged into the saved node list: a node found again (same
+// serial, else same id) keeps its name, and the saved default stays the
+// default when it was found; otherwise the first node found is
+const mergeScannedNodes = (devices, saved) => {
+  let old = saved;
+  if (typeof old === 'string') { try { old = JSON.parse(old); } catch (e) { old = []; } }
+  if (!Array.isArray(old)) old = [];
+  const nodes = devices.map(d => {
+    const prev = old.find(o => d.serial && o.serial === d.serial) || old.find(o => o.nodeId === d.nodeId);
+    return { nodeId: d.nodeId, serial: d.serial, name: (prev && prev.name) || '', default: !!(prev && prev.default) };
+  });
+  if (!nodes.some(n => n.default)) nodes[0].default = true;
+  else { let seen = false; nodes.forEach(n => { if (n.default) { n.default = !seen; seen = true; } }); }
+  return nodes;
+};
+// The inverter's json over the shared request (the app's poll may already
+// be waiting on one), given up after `ms`
+const jsonWithin = (ms) => Promise.race([
+  api.getJSON('json'),
+  new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
+]);
+const SetupGuide = ({ info, onDone, onSaved }) => {
   const { dispatch } = useContext(Store);
   const arch = info.arch || '';
   const [step, setStep] = useState(1);
@@ -7395,7 +7454,8 @@ const SetupGuide = ({ info, onDone }) => {
   const [board, setBoard] = useState('');
   const [rx, setRx] = useState('');
   const [tx, setTx] = useState('');
-  const [speed, setSpeed] = useState(2); // 0/1/2 = 125/250/500 kbps
+  // 0/1/2 = 125/250/500 kbps; a rerun starts from the saved speed
+  const [speed, setSpeed] = useState(() => ([0, 1, 2].includes(info.can_speed) ? info.can_speed : 2));
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null); // { ok, title, note }
   const [err, setErr] = useState('');
@@ -7415,7 +7475,16 @@ const SetupGuide = ({ info, onDone }) => {
       setTx(String(isCan ? (info.can_tx_pin ?? 5) : (info.uart_tx_pin ?? 3)));
     }
   };
-  const pins = () => preset || { rx: parseInt(rx, 10), tx: parseInt(tx, 10) };
+  // Custom pins change RX and TX only: the transceiver power, standby and
+  // LED pins already saved are kept (a preset sets all of them)
+  const pins = () => preset || {
+    rx: parseInt(rx, 10), tx: parseInt(tx, 10),
+    ...(isCan ? {
+      pwr: optPin(info.can_pwr_pin), pwrInv: info.can_pwr_inv === true,
+      en: optPin(info.can_en_pin), enInv: info.can_en_inv === true,
+      led: optPin(info.can_led_pin), ledInv: info.can_led_inv === true,
+    } : {}),
+  };
   const post = async (nodes) => {
     const b = pins();
     const p = new URLSearchParams();
@@ -7426,12 +7495,13 @@ const SetupGuide = ({ info, onDone }) => {
       p.set('can_pwr_pin', b.pwr != null ? b.pwr : ''); p.set('can_pwr_inv', b.pwrInv ? '1' : '0');
       p.set('can_en_pin', b.en != null ? b.en : ''); p.set('can_en_inv', b.enInv ? '1' : '0');
       p.set('can_led_pin', b.led != null ? b.led : ''); p.set('can_led_inv', b.ledInv ? '1' : '0');
-      if (nodes) { p.set('can_nodes', JSON.stringify(nodes)); p.set('can_node_id', nodes[0].nodeId); }
+      if (nodes) { p.set('can_nodes', JSON.stringify(nodes)); p.set('can_node_id', nodes.find(n => n.default).nodeId); }
     } else {
       p.set('uart_rx_pin', b.rx); p.set('uart_tx_pin', b.tx);
     }
     const r = await fetch('/settings?' + p.toString(), { method: 'POST' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
+    if (onSaved) onSaved();
   };
   const next = () => {
     if (step === 2) {
@@ -7440,6 +7510,10 @@ const SetupGuide = ({ info, onDone }) => {
         const r = parseInt(rx, 10), t = parseInt(tx, 10);
         if (!(r >= 0 && r <= 48) || !(t >= 0 && t <= 48)) { setErr('Enter RX and TX GPIO numbers from 0 to 48.'); return; }
         if (r === t) { setErr('RX and TX must be different pins.'); return; }
+        // The chip's flash pins: the firmware refuses them (using one would crash the board)
+        const flash = arch === 'esp32s3' ? [26, 32] : arch === 'esp32' ? [6, 11] : null;
+        const onFlash = (n) => flash && n >= flash[0] && n <= flash[1];
+        if (onFlash(r) || onFlash(t)) { setErr('GPIO ' + flash[0] + '–' + flash[1] + ' are wired to the flash chip on this board. Pick other pins.'); return; }
       }
     }
     setErr(''); setStep(step + 1);
@@ -7452,28 +7526,37 @@ const SetupGuide = ({ info, onDone }) => {
       await new Promise(r => setTimeout(r, 1200)); // let the link come up on the new pins
       if (isCan) {
         let devices = [];
-        try { const r = await fetch('/can-scan'); if (r.ok) devices = await r.json(); } catch (e) { /* none */ }
+        try {
+          // The device scans for about 6 s; a stalled reply must not keep the button busy
+          const ac = new AbortController();
+          const t = setTimeout(() => ac.abort(), 15000);
+          try { const r = await fetch('/can-scan', { signal: ac.signal }); if (r.ok) devices = await r.json(); } finally { clearTimeout(t); }
+        } catch (e) { /* none */ }
         if (Array.isArray(devices) && devices.length) {
-          const nodes = devices.map((d, i) => ({ nodeId: d.nodeId, serial: d.serial, name: '', default: i === 0 }));
+          const nodes = mergeScannedNodes(devices, info.can_nodes);
+          const def = nodes.find(n => n.default);
           dispatch({ type: 'SET_CAN_NODES', payload: nodes });
-          dispatch({ type: 'SET_CAN_CONFIG', payload: { canMode: true, canNodeId: nodes[0].nodeId } });
-          dispatch({ type: 'SET_CAN_NODE', payload: nodes[0].nodeId });
-          await post(nodes); // the found nodes are kept with a save, as on the Settings page
-          setResult({ ok: true, title: 'Found ' + nodes.length + (nodes.length > 1 ? ' devices' : ' device') + ' on the bus',
-            note: 'Node ' + nodes[0].nodeId + ' is the default. You can rename the nodes under Settings → Data Interface.' });
+          dispatch({ type: 'SET_CAN_CONFIG', payload: { canMode: true, canNodeId: def.nodeId } });
+          dispatch({ type: 'SET_CAN_NODE', payload: def.nodeId });
+          const title = 'Found ' + nodes.length + (nodes.length > 1 ? ' devices' : ' device') + ' on the bus';
+          try {
+            await post(nodes); // the found nodes are kept with a save, as on the Settings page
+            setResult({ ok: true, title, note: 'Node ' + def.nodeId + ' is the default.' });
+          } catch (e) {
+            // CAN mode and the pins are saved; only the node list isn't
+            setResult({ ok: false, title, note: "Couldn't store the node list on the module. Scan again under Settings → Data Interface." });
+          }
         } else {
           setResult({ ok: false, title: 'No inverter found on the bus',
             note: 'Check the CAN H and L wiring and termination, that the inverter is powered, and that the bus speed matches. Most OpenInverter boards use 500 kbps.' });
         }
       } else {
+        // Shares the app poll's request, so it doesn't queue behind it on the
+        // one UART; a slow json takes about 4 s, so allow two tries of 8 s
         let answer = null;
-        try {
-          const ac = new AbortController();
-          const t = setTimeout(() => ac.abort(), 5000);
-          const r = await fetch('/cmd?cmd=json', { signal: ac.signal });
-          clearTimeout(t);
-          if (r.ok) answer = await r.json();
-        } catch (e) { /* no reply */ }
+        for (let i = 0; i < 2 && !answer; i++) {
+          try { answer = await jsonWithin(8000); } catch (e) { /* no reply */ }
+        }
         if (answer && typeof answer === 'object' && Object.keys(answer).length) {
           const v = answer.version;
           const venums = v ? parseEnums(v.unit) : null;
@@ -7535,7 +7618,10 @@ const SetupGuide = ({ info, onDone }) => {
         ${step > 1 && html`<button type="button" id="setup-back" onclick=${() => { setErr(''); setStep(step === 4 ? 3 : step - 1); }} disabled=${busy}>Back</button>`}
         ${step < 3 && html`<button type="button" id="setup-next" class="primary" onclick=${next}>Next</button>`}
         ${step === 3 && html`<button type="button" id="setup-run" class="primary" onclick=${run} disabled=${busy}>${busy ? (isCan ? 'Scanning…' : 'Checking…') : (isCan ? 'Save and scan' : 'Save and check')}</button>`}
-        ${step === 4 && html`<button type="button" id="setup-done" class="primary" onclick=${onDone}>${result && result.ok ? 'Open the Dashboard' : 'Finish anyway'}</button>`}
+        ${step === 4 && html`<button type="button" id="setup-done" class="primary" onclick=${() => {
+          if (result && result.ok) dispatch({ type: 'SET_ACTIVE_TAB', payload: 'dashboard' });
+          onDone();
+        }}>${result && result.ok ? 'Open the Dashboard' : 'Finish anyway'}</button>`}
       </div>
     </div>
   </${Modal}>`;
@@ -7545,6 +7631,9 @@ const App = () => {
   const [state, dispatch] = useReducer(reducer, initialState);
   // First-run setup: the /settings reply of a board that has none saved yet
   const [setupInfo, setSetupInfo] = useState(null);
+  // Bumped when the setup saves, so an open Settings page reloads the saved
+  // values (its form would otherwise save the old ones back)
+  const [settingsGen, setSettingsGen] = useState(0);
   const store = useMemo(() => ({ state, dispatch }), [state]);
   // The poll effect below only re-runs on rate/logging changes, so it must
   // read the current tab through a ref — a closure would go stale and keep
@@ -7605,7 +7694,9 @@ const App = () => {
   }, []);
   // Settings → Data Interface → Guided setup opens it again, on fresh settings
   useEffect(() => {
-    const open = () => fetch('/settings').then(r => r.json()).then(setSetupInfo).catch(() => {});
+    const open = () => fetch('/settings')
+      .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(setSetupInfo).catch(() => {});
     window.addEventListener('oi-open-setup', open);
     return () => window.removeEventListener('oi-open-setup', open);
   }, []);
@@ -7738,12 +7829,12 @@ const App = () => {
             ${tab === 'logger' && html`<${Logger} />`}
             ${tab === 'canmapping' && html`<${CanMapping} />`}
             ${tab === 'files' && html`<${Files} />`}
-            ${tab === 'settings' && html`<${Settings} />`}
+            ${tab === 'settings' && html`<${Settings} key=${settingsGen} />`}
             ${tab === 'support' && html`<${Support} />`}
           </div>
         </div>
       </div>
-      ${setupInfo && html`<${SetupGuide} info=${setupInfo} onDone=${() => setSetupInfo(null)} />`}
+      ${setupInfo && html`<${SetupGuide} info=${setupInfo} onDone=${() => setSetupInfo(null)} onSaved=${() => setSettingsGen(g => g + 1)} />`}
     </${Store.Provider}>
   `;
 };

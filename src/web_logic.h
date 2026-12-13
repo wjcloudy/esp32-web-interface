@@ -334,12 +334,16 @@ inline bool isUiAsset(const char* path)
 
 // Reading a file through the static handler (onNotFound): UI assets are
 // public, everything else (layouts, logs, uploads, SD card) needs a viewer.
-// ".." and control characters are refused outright.
+// The settings file is an admin's: it holds the MQTT broker, user and client
+// id that /mqtt keeps from other roles. ".." and control characters are
+// refused outright.
 inline Perm staticPerm(const char* path)
 {
   if (!path || path[0] != '/') return PERM_DENY;
   for (const char* c = path; *c; c++) if ((uint8_t)*c < 0x20 || *c == '\\') return PERM_DENY;
   if (strstr(path, "..")) return PERM_DENY;
+  if (strcmp(path, "/settings.json") == 0 || strcmp(path, "/settings.json.gz") == 0 ||
+      strcmp(path, "/settings.tmp") == 0) return PERM_ADMIN;
   return isUiAsset(path) ? PERM_PUBLIC : PERM_READ;
 }
 
@@ -650,10 +654,13 @@ enum CfgSyncAction { CFG_SYNC_NONE, CFG_SYNC_SAVE_TO_NVS, CFG_SYNC_RESTORE_FILE 
 // Boot-time decision for one mirrored file. The file wins when present, so
 // a backup restored through the Files tab (or an older firmware's file)
 // becomes the kept copy; NVS only fills in a file the update erased.
+// An empty file (a save cut short by a full filesystem or a power loss) counts
+// as missing: the NVS copy is restored rather than every setting defaulting.
 inline CfgSyncAction cfgSyncAction(bool fileExists, size_t fileLen, bool nvsHas, bool sameAsNvs)
 {
+  if (fileExists && fileLen == 0) return nvsHas ? CFG_SYNC_RESTORE_FILE : CFG_SYNC_NONE;
   if (fileExists) {
-    if (fileLen == 0 || fileLen > CFG_MIRROR_MAX) return CFG_SYNC_NONE;
+    if (fileLen > CFG_MIRROR_MAX) return CFG_SYNC_NONE;
     return sameAsNvs ? CFG_SYNC_NONE : CFG_SYNC_SAVE_TO_NVS;
   }
   return nvsHas ? CFG_SYNC_RESTORE_FILE : CFG_SYNC_NONE;

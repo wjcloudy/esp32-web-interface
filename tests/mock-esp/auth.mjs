@@ -78,6 +78,7 @@ export function isUiAsset(path) {
 export function staticPerm(path) {
   if (typeof path !== 'string' || path[0] !== '/') return PERM.DENY;
   if (hasCtl(path) || path.includes('\\') || path.includes('..')) return PERM.DENY;
+  if (path === '/settings.json' || path === '/settings.json.gz' || path === '/settings.tmp') return PERM.ADMIN; // MQTT broker details
   return isUiAsset(path) ? PERM.PUBLIC : PERM.READ;
 }
 

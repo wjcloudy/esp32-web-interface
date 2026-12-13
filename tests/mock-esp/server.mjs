@@ -760,8 +760,10 @@ export function createMockEsp({ port = 0, ssePort = 0 } = {}) {
         }
         if (mayWrite && q.has('reset_settings')) {
           // cfgResetAll(): device config back to defaults (file + NVS copy),
-          // users/Wi-Fi/layouts untouched; the device then reboots
-          settings = { ...freshSettings(), configured: false }; canNodes = null; mqtt = freshMqtt();
+          // users/Wi-Fi/layouts untouched; the device then reboots. Its Wi-Fi
+          // history stays in NVS, so it still counts as set up (no first-run
+          // setup), as on the firmware
+          settings = freshSettings(); canNodes = null; mqtt = freshMqtt();
           files.delete('settings.json'); files.delete('uiprefs.json');
           return text('{"result":"ok","rebooting":true}', 'text/json');
         }
@@ -795,6 +797,15 @@ export function createMockEsp({ port = 0, ssePort = 0 } = {}) {
           if (s.can_pwr_pin < -1 || s.can_pwr_pin > 48) s.can_pwr_pin = -1;
           if (s.can_en_pin < -1 || s.can_en_pin > 48) s.can_en_pin = -1;
           if (s.can_led_pin < -1 || s.can_led_pin > 48) s.can_led_pin = -1;
+          // boardPin(): the mock is a classic ESP32, whose flash pins (6..11)
+          // would crash it and input-only pins (34..39) can't drive an output
+          const flashPin = (v) => v >= 6 && v <= 11, inputOnly = (v) => v >= 34 && v <= 39;
+          if (flashPin(s.uart_rx_pin)) s.uart_rx_pin = 3;
+          if (flashPin(s.uart_tx_pin) || inputOnly(s.uart_tx_pin)) s.uart_tx_pin = 1;
+          if (flashPin(s.can_rx_pin)) s.can_rx_pin = 4;
+          if (flashPin(s.can_tx_pin) || inputOnly(s.can_tx_pin)) s.can_tx_pin = 5;
+          for (const k of ['can_pwr_pin', 'can_en_pin', 'can_led_pin']) if (flashPin(s[k]) || inputOnly(s[k])) s[k] = -1;
+          if (s.can_led_pin >= 0 && [s.can_rx_pin, s.can_tx_pin, s.can_pwr_pin, s.can_en_pin].includes(s.can_led_pin)) s.can_led_pin = -1;
           s.can_node_id = Math.max(CAN_NODE_ID_MIN, Math.min(CAN_NODE_ID_MAX, s.can_node_id));
           if (s.can_speed < 0 || s.can_speed > 2) s.can_speed = 2;
           if (q.has('can_nodes')) canNodes = q.get('can_nodes');

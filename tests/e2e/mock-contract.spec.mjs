@@ -187,6 +187,12 @@ test.describe('Mock ESP contract: settings & wifi', () => {
     expect(s.can_nodes).toEqual([{ nodeId: 3, name: 'rear', default: true }]);
   });
 
+  test('/settings refuses flash and input-only pins (firmware boardPin)', async ({ mock }) => {
+    await fetch(mock.url + '/settings?can_mode=1&can_rx_pin=7&can_tx_pin=35&can_led_pin=9&uart_rx_pin=11&uart_tx_pin=36', { method: 'POST' });
+    const s = await fetch(mock.url + '/settings').then(r => r.json());
+    expect(s).toMatchObject({ can_rx_pin: 4, can_tx_pin: 5, can_led_pin: -1, uart_rx_pin: 3, uart_tx_pin: 1 });
+  });
+
   test('/wifi serves the templated page and rejects a short AP password', async ({ mock }) => {
     const page = await get(mock.url + '/wifi');
     expect(page.body).toMatch(/id="staSSID"[^>]*value="mocknet"/);
@@ -260,7 +266,8 @@ test.describe('Mock ESP contract: permission model matches the firmware', () => 
 
   test('static and file classification', () => {
     for (const p of ['/', '/app.js', '/app.js.gz', '/manifest.json', '/wifi.html']) expect(staticPerm(p), p).toBe(PERM.PUBLIC);
-    for (const p of ['/settings.json', '/presets.json', '/subscription.js', '/x.bin', '/img-logo.png', '/img-a.png.gz']) expect(staticPerm(p), p).toBe(PERM.READ);
+    for (const p of ['/settings.json', '/settings.json.gz', '/settings.tmp']) expect(staticPerm(p), p).toBe(PERM.ADMIN);
+    for (const p of ['/presets.json', '/subscription.js', '/x.bin', '/img-logo.png', '/img-a.png.gz']) expect(staticPerm(p), p).toBe(PERM.READ);
     for (const p of ['/../x', 'app.js', '/a\\b']) expect(staticPerm(p), p).toBe(PERM.DENY);
     for (const p of ['favorites.json', 'subscription.js', '/x.bin', 'img-logo.png', '/img-car.jpg', '/img-a.webp', '/img-a.gif']) expect(filePerm(p), p).toBe(PERM.WRITE);
     // image-tile uploads: only raster pictures under the img- prefix are data

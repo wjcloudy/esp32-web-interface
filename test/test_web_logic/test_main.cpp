@@ -408,8 +408,10 @@ void test_cfgSyncAction_file_wins_when_present()
   TEST_ASSERT_EQUAL_INT(CFG_SYNC_SAVE_TO_NVS, cfgSyncAction(true, 200, false, false));
   TEST_ASSERT_EQUAL_INT(CFG_SYNC_SAVE_TO_NVS, cfgSyncAction(true, 200, true, false));
   TEST_ASSERT_EQUAL_INT(CFG_SYNC_NONE, cfgSyncAction(true, 200, true, true));
-  // Empty or oversized files are never mirrored (or allowed to clobber NVS)
-  TEST_ASSERT_EQUAL_INT(CFG_SYNC_NONE, cfgSyncAction(true, 0, true, false));
+  // Empty or oversized files are never mirrored (or allowed to clobber NVS);
+  // an empty one is a save cut short, so the NVS copy comes back
+  TEST_ASSERT_EQUAL_INT(CFG_SYNC_RESTORE_FILE, cfgSyncAction(true, 0, true, false));
+  TEST_ASSERT_EQUAL_INT(CFG_SYNC_NONE, cfgSyncAction(true, 0, false, false));
   TEST_ASSERT_EQUAL_INT(CFG_SYNC_NONE, cfgSyncAction(true, CFG_MIRROR_MAX + 1, true, false));
   TEST_ASSERT_EQUAL_INT(CFG_SYNC_SAVE_TO_NVS, cfgSyncAction(true, CFG_MIRROR_MAX, false, false));
 }
