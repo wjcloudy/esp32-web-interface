@@ -71,6 +71,7 @@ using weblogic::findArrayEnd;
 
 #ifndef DBG_OUTPUT_PORT
 #define DBG_OUTPUT_PORT Serial2
+#define OI_DBG_NOT_USB 1 // Serial2 (GPIO17): debug output never reaches USB
 #endif
 
 #ifndef ENABLE_SDCARD
@@ -3661,8 +3662,45 @@ static void mqttTick()
   }
 }
 
+// Why the chip last restarted, printed on the USB console. The ROM's own
+// "rst:0xc (SW_CPU_RESET)" line is the same for a crash, a brownout and a
+// deliberate restart, and on builds where the inverter link takes UART0's
+// pins (Wemos: TX=GPIO3) the crash or brownout message itself goes out on the
+// inverter pins, never reaching USB. So a boot loop shows on USB only as ROM
+// lines; this names the cause of each restart at the start of the next boot.
+static void reportResetReason()
+{
+  const char* why;
+  const char* hint = "";
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   why = "power-on"; break;
+    case ESP_RST_EXT:       why = "reset pin"; break;
+    case ESP_RST_SW:        why = "software restart"; break;
+    case ESP_RST_PANIC:     why = "crash (panic)"; break;
+    case ESP_RST_INT_WDT:   why = "interrupt watchdog"; break;
+    case ESP_RST_TASK_WDT:  why = "task watchdog"; break;
+    case ESP_RST_WDT:       why = "watchdog"; break;
+    case ESP_RST_DEEPSLEEP: why = "wake from deep sleep"; break;
+    case ESP_RST_BROWNOUT:
+      why = "brownout";
+      hint = " (supply voltage dipped, usually when Wi-Fi starts: try a stronger USB port or supply)";
+      break;
+    case ESP_RST_SDIO:      why = "SDIO"; break;
+    default:                why = "unknown"; break;
+  }
+#ifdef OI_DBG_NOT_USB
+  // The debug port isn't the USB console here: write to UART0 directly,
+  // while it still has its default pins. On the Wemos/CanLite wiring that's
+  // GPIO1, the inverter's TX line, which the ROM's boot text already uses;
+  // the inverter receives on GPIO3, so it never sees this
+  ets_printf("[oi] last reset: %s%s\n", why, hint);
+#endif
+  DBG_OUTPUT_PORT.printf("[oi] last reset: %s%s\n", why, hint);
+}
+
 void setup(void){
   DBG_OUTPUT_PORT.begin(115200);
+  reportResetReason(); // first, before initUART() moves UART0's pins
   //Inverter.setRxBufferSize(50000);
   //Inverter.begin(115200, SERIAL_8N1, INVERTER_RX, INVERTER_TX);
   //Need to use low level Espressif IDF API instead of Serial to get high enough data rates
