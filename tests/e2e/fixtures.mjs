@@ -22,6 +22,8 @@ export const test = base.extend({
       }),
       /** Switch the device into CAN mode before the page loads (as a saved setting). */
       enableCan: async () => fetch(url + '/settings?can_mode=1', { method: 'POST' }),
+      /** A freshly flashed board: nothing saved yet, starter AP on the default password. */
+      fresh: async () => fetch(url + '/__test/fresh'),
       /** SSE listener state: 'on', 'off' (port refuses connections), '404' or 'hang' (takes the connection, never answers). */
       setSse: async (mode) => fetch(url + '/__test/sse?mode=' + mode),
       /** Delay every reply (both ports) by `ms`: a client far away. */

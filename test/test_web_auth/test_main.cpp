@@ -499,7 +499,9 @@ void test_staticPerm()
   for (const char* p : { "/", "/index.html", "/app.js", "/app.js.gz", "/style.css", "/favicon.svg", "/icon-180.png",
                          "/manifest.json", "/wifi.html", "/sw.js", "/docstrings.js" })
     TEST_ASSERT_EQUAL_INT_MESSAGE(PERM_PUBLIC, staticPerm(p), p);
-  for (const char* p : { "/settings.json", "/presets.json", "/paramlog.json", "/uiprefs.json", "/firmware.bin",
+  for (const char* p : { "/settings.json", "/settings.json.gz", "/settings.tmp" })
+    TEST_ASSERT_EQUAL_INT_MESSAGE(PERM_ADMIN, staticPerm(p), p);
+  for (const char* p : { "/presets.json", "/paramlog.json", "/uiprefs.json", "/firmware.bin",
                          "/0000000001.bin", "/gauges-sample.json", "/notes.txt", "/manifest.json.bak", "/subscription.js",
                          "/img-logo.png", "/img-car.jpg", "/img-a.jpeg", "/img-a.webp", "/img-a.gif", "/img-a.png.gz" })
     TEST_ASSERT_EQUAL_INT_MESSAGE(PERM_READ, staticPerm(p), p);
@@ -615,7 +617,7 @@ void test_fuzz_auth_parsers()
       TEST_ASSERT_NULL(strchr(c, ';'));
     }
     Perm sp = staticPerm(c);
-    TEST_ASSERT_TRUE(sp == PERM_PUBLIC || sp == PERM_READ || sp == PERM_DENY);
+    TEST_ASSERT_TRUE(sp == PERM_PUBLIC || sp == PERM_READ || sp == PERM_ADMIN || sp == PERM_DENY);
     if (sp != PERM_DENY) TEST_ASSERT_NULL(strstr(c, ".."));
     Perm fp = filePerm(c);
     TEST_ASSERT_TRUE(fp == PERM_WRITE || fp == PERM_ADMIN || fp == PERM_DENY);

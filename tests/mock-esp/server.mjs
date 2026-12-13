@@ -28,6 +28,7 @@
 //   POST /__test/otainfo         -> merge JSON body into the /otainfo reply
 //                                   (its version is also what /version reports)
 //   GET  /__test/set-arch?a=     -> reported board arch (blank = omit)
+//   GET  /__test/fresh           -> a freshly flashed board: nothing saved yet, starter AP password
 //   GET  /__test/add-value?name=&value=&unit= -> add a spot value
 //   GET  /__test/can-cache?loaded=0|1 -> CAN param cache state (0 = device offline)
 //   GET  /__test/sse?mode=on|off|404  -> SSE listener: normal / port closed / refuse
@@ -115,6 +116,9 @@ function freshSettings() {
     serial_console_available: false, serial_console: false,
     can_mode: false, can_node_id: 1, can_speed: 2, can_rx_pin: 4, can_tx_pin: 5,
     can_pwr_pin: -1, can_pwr_inv: false, can_en_pin: -1, can_en_inv: false, can_led_pin: -1, can_led_inv: false, arch: 'esp32',
+    // A board that has saved settings before (the firmware reports false only
+    // on a fresh or erased board; /__test/fresh simulates that)
+    configured: true, ap_ssid: 'ESP_A1B2C3', ap_default_pw: false,
   };
 }
 
@@ -495,6 +499,11 @@ export function createMockEsp({ port = 0, ssePort = 0 } = {}) {
         Object.assign(otainfo, JSON.parse(body.toString() || '{}'));
         return text('ok');
       }
+      if (p === '/__test/fresh') {
+        settings.configured = false; settings.ap_default_pw = true;
+        files.delete('settings.json');
+        return text('ok');
+      }
       if (p === '/__test/set-arch') { // set the reported board arch, or omit it (blank)
         const a = q.get('a');
         if (a) settings.arch = a; else delete settings.arch;
@@ -751,11 +760,15 @@ export function createMockEsp({ port = 0, ssePort = 0 } = {}) {
         }
         if (mayWrite && q.has('reset_settings')) {
           // cfgResetAll(): device config back to defaults (file + NVS copy),
-          // users/Wi-Fi/layouts untouched; the device then reboots
+          // users/Wi-Fi/layouts untouched; the device then reboots. Its Wi-Fi
+          // history stays in NVS, so it still counts as set up (no first-run
+          // setup), as on the firmware
           settings = freshSettings(); canNodes = null; mqtt = freshMqtt();
           files.delete('settings.json'); files.delete('uiprefs.json');
           return text('{"result":"ok","rebooting":true}', 'text/json');
         }
+        // Any saved setting writes settings.json: the board counts as set up
+        if (mayWrite && ['dev_name', 'ap_fallback', 'sd_enabled', 'serial_console', 'can_mode'].some(k => q.has(k))) settings.configured = true;
         if (mayWrite && q.has('dev_name')) { settings.dev_name = q.get('dev_name').slice(0, 32); return ok(); }
         if (mayWrite && q.has('ap_fallback')) { settings.ap_fallback = q.get('ap_fallback') === '1'; return ok(); }
         // Saved, but the card is only probed at boot: sd_card doesn't change here
@@ -784,6 +797,15 @@ export function createMockEsp({ port = 0, ssePort = 0 } = {}) {
           if (s.can_pwr_pin < -1 || s.can_pwr_pin > 48) s.can_pwr_pin = -1;
           if (s.can_en_pin < -1 || s.can_en_pin > 48) s.can_en_pin = -1;
           if (s.can_led_pin < -1 || s.can_led_pin > 48) s.can_led_pin = -1;
+          // boardPin(): the mock is a classic ESP32, whose flash pins (6..11)
+          // would crash it and input-only pins (34..39) can't drive an output
+          const flashPin = (v) => v >= 6 && v <= 11, inputOnly = (v) => v >= 34 && v <= 39;
+          if (flashPin(s.uart_rx_pin)) s.uart_rx_pin = 3;
+          if (flashPin(s.uart_tx_pin) || inputOnly(s.uart_tx_pin)) s.uart_tx_pin = 1;
+          if (flashPin(s.can_rx_pin)) s.can_rx_pin = 4;
+          if (flashPin(s.can_tx_pin) || inputOnly(s.can_tx_pin)) s.can_tx_pin = 5;
+          for (const k of ['can_pwr_pin', 'can_en_pin', 'can_led_pin']) if (flashPin(s[k]) || inputOnly(s[k])) s[k] = -1;
+          if (s.can_led_pin >= 0 && [s.can_rx_pin, s.can_tx_pin, s.can_pwr_pin, s.can_en_pin].includes(s.can_led_pin)) s.can_led_pin = -1;
           s.can_node_id = Math.max(CAN_NODE_ID_MIN, Math.min(CAN_NODE_ID_MAX, s.can_node_id));
           if (s.can_speed < 0 || s.can_speed > 2) s.can_speed = 2;
           if (q.has('can_nodes')) canNodes = q.get('can_nodes');

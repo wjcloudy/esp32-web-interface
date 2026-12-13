@@ -40,8 +40,9 @@
   for (const [name, content] of Object.entries(D.FILES)) files.set(name, JSON.stringify(content));
   const settings = {
     dev_name: D.deviceName, txrx_swapped: false, uart_rx_pin: 1, uart_tx_pin: 3, ap_fallback: false,
+    configured: true, // a set-up module: the demo never shows the first-run connection setup
     can_mode: query.get('can') === '1', can_node_id: 1, can_speed: 2, can_rx_pin: 4, can_tx_pin: 5,
-    can_pwr_pin: -1, can_pwr_inv: false, can_en_pin: -1, can_en_inv: false, arch: 'esp32',
+    can_pwr_pin: -1, can_pwr_inv: false, can_en_pin: -1, can_en_inv: false, can_led_pin: -1, can_led_inv: false, arch: 'esp32',
   };
   let canNodes = settings.can_mode ? [{ nodeId: 1, serial: 3405691582, name: 'VCU', default: true }] : null;
   let canMap = D.CAN_MAP.map(m => ({ ...m }));
@@ -244,8 +245,8 @@
       s.can_mode = q.get('can_mode') === '1';
       for (const k of ['can_node_id', 'can_speed', 'can_rx_pin', 'can_tx_pin', 'uart_rx_pin', 'uart_tx_pin'])
         if (q.has(k)) s[k] = parseInt(q.get(k)) || 0;
-      for (const k of ['can_pwr_pin', 'can_en_pin']) if (q.has(k)) s[k] = q.get(k) === '' ? -1 : parseInt(q.get(k));
-      for (const k of ['can_pwr_inv', 'can_en_inv']) if (q.has(k)) s[k] = q.get(k) === '1';
+      for (const k of ['can_pwr_pin', 'can_en_pin', 'can_led_pin']) if (q.has(k)) s[k] = q.get(k) === '' ? -1 : parseInt(q.get(k));
+      for (const k of ['can_pwr_inv', 'can_en_inv', 'can_led_inv']) if (q.has(k)) s[k] = q.get(k) === '1';
       if (q.has('can_nodes')) { try { canNodes = JSON.parse(q.get('can_nodes')); } catch (e) {} }
       return ok();
     }

@@ -108,11 +108,15 @@ phone it installs to the home screen like an app.
    esptool.py --chip esp32s3 write_flash 0x0 esp32s3_vX.Y-0x000.bin   # ESP32-S3
    ```
 
-3. **Connect.** Join the board's Wi-Fi access point and browse to http://192.168.4.1/ - or, once
-   it is on your network (Settings → Wi-Fi), to http://inverter.local/ (or `<device name>.local`).
+3. **Connect.** Join the board's Wi-Fi access point (`ESP_XXXXXX`; on a fresh install its password
+   is `inverter123`, so change it under Settings → Wi-Fi) and browse to http://192.168.4.1/ - or,
+   once it is on your network (Settings → Wi-Fi), to http://inverter.local/ (or `<device name>.local`).
 
-4. **Pick a transport** in **Settings → Device & Connection**: **UART** (the default) or **CAN bus**,
-   then Save. In CAN mode, scan for devices: the first node found becomes the boot default.
+4. **Pick a transport.** On a fresh install a guided setup opens: choose **UART** or **CAN bus**,
+   then your board's preset (or custom pins), and it saves and checks the link, scanning for
+   devices in CAN mode. You can run it again, or set everything by hand, in **Settings → Device &
+   Connection**. In CAN mode the first node found becomes the boot default. Updates keep your
+   settings and never show the setup.
 
 ## Features
 
