@@ -463,7 +463,7 @@ button:disabled:hover { background: var(--ctl-bg); border-color: var(--border); 
 .mqtt-retain .toggle-row { width: 100%; }
 .mqtt-warn { color: var(--tone-warn); font-size: .72rem; margin: 0; }
 .mqtt-actions { display: flex; align-items: center; gap: 10px; margin-top: .6rem; }
-.mqtt-actions button { font-size: .75rem; padding: 4px 14px; }
+.mqtt-actions { justify-content: flex-end; border-top: 1px solid var(--border); padding-top: .7rem; margin-top: .8rem; }
 .mqtt-ok { color: var(--accent); font-size: .75rem; font-weight: 600; }
 .mqtt-err { color: var(--red); font-size: .75rem; }
 @media (max-width: 480px) { .mqtt-form { grid-template-columns: 1fr; } }
@@ -1367,14 +1367,71 @@ optgroup { background: var(--surface2); color: var(--text3); font-style: normal;
 .setup-later { border: none; background: none; color: var(--text2); font-size: .8rem; padding: 4px 0; width: auto; }
 .link-btn { border: none; background: none; padding: 0; margin-left: 6px; width: auto; color: var(--accent); font-size: inherit; text-decoration: underline; cursor: pointer; }
 
-/* Connection pins (Settings → Data Interface and the guided setup) */
-.pin-fields { margin: 0 0 .5rem; }
-.pin-pair { display: flex; gap: 10px; margin: 0 0 .35rem; }
-.pin-pair label { font-size: .75rem; color: var(--text2); display: flex; align-items: center; gap: 6px; }
-.pin-fields input[type="number"] { width: 4.5em; padding: 2px 4px; }
-.pin-row { display: flex; gap: 10px; align-items: center; margin: 0 0 .25rem; }
-.pin-row > label:first-child { font-size: .75rem; color: var(--text2); width: 7em; }
-.pin-inv { font-size: .72rem; display: inline-flex; align-items: center; gap: 4px; color: var(--text2); }
-.pin-inv input { width: auto; }
-.pin-opt-tag { font-weight: 400; color: var(--text3); }
-.pin-help { color: var(--text2); font-size: .76rem; margin: .25rem 0 0; line-height: 1.4; }
+/* ===== Settings forms (shared by its cards and the guided setup) ===== */
+/* label above control, the same size everywhere; two columns where there's
+   room, one on a phone */
+.set-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 12px; margin: .25rem 0 .6rem; }
+.set-stack { display: flex; flex-direction: column; gap: 8px; max-width: 420px; }
+.set-field { display: flex; flex-direction: column; gap: 4px; font-size: .76rem; font-weight: 600; color: var(--text2); min-width: 0; }
+.set-field > input, .set-field > select { width: 100%; box-sizing: border-box; font-weight: 400; }
+.set-hint { font-weight: 400; color: var(--text3); margin-left: 4px; }
+.set-help { color: var(--text3); font-size: .74rem; line-height: 1.45; margin: .4rem 0 0; max-width: 60ch; }
+.set-msg { color: var(--accent); font-size: .78rem; font-weight: 600; margin: .5rem 0 0; }
+.set-inline { display: flex; gap: 8px; max-width: 420px; }
+.set-inline > input { flex: 1; min-width: 0; }
+/* card footer: what's pending on the left, the action on the right */
+.set-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
+.dash-box > .set-actions { border-top: 1px solid var(--border); margin-top: .8rem; padding-top: .7rem; }
+.set-status { flex: 1; min-width: 10em; font-size: .76rem; color: var(--text2); }
+.set-status:empty { visibility: hidden; }
+.set-status.dirty { color: var(--amber); }
+.set-status.bad { color: var(--red); font-weight: 600; }
+.seg-wide { display: flex; width: max-content; max-width: 100%; margin: 0 0 .6rem; }
+
+/* Connection pins: GPIO dropdowns (only the pins this chip can use) */
+.pin-fields { margin: 0 0 .25rem; }
+.pin-fields .set-grid { margin-top: 0; }
+.pin-row { display: grid; grid-template-columns: 8.5em minmax(6em, 10em) auto; justify-content: start; gap: 8px 14px; align-items: center; margin: 0 0 6px; }
+.pin-row-label { font-size: .76rem; color: var(--text2); }
+.pin-select { width: 100%; font-variant-numeric: tabular-nums; }
+.pin-inv { font-size: .76rem; display: inline-flex; align-items: center; gap: 6px; color: var(--text2); cursor: pointer; }
+.pin-inv input { width: 16px; height: 16px; margin: 0; }
+.pin-inv:has(input:disabled) { opacity: .45; cursor: default; }
+.pin-opt-tag { font-weight: 400; color: var(--text3); text-transform: none; letter-spacing: 0; }
+.pin-about { font-size: .74rem; color: var(--text3); margin: .3rem 0 0; }
+.pin-about summary { cursor: pointer; color: var(--text2); width: max-content; }
+.pin-about p { margin: .35rem 0 0; line-height: 1.45; max-width: 60ch; }
+
+/* CAN devices: one tappable row each */
+.node-list { display: flex; flex-direction: column; gap: 6px; margin: .5rem 0 0; }
+.node-row { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 12px; min-height: 40px; box-sizing: border-box;
+  background: var(--surface2); border: 1px solid var(--border); border-radius: var(--radius-xs); font-size: .8rem; cursor: pointer; }
+.node-row:hover { border-color: var(--border2); }
+.node-row.active { border-color: var(--accent); background: var(--accent-glow); }
+.node-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.node-name { font-weight: 650; }
+.node-sn { color: var(--text3); font-size: .72rem; }
+.node-acts { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.node-acts button { padding: 4px 10px; font-size: .74rem; }
+.node-acts .node-del { padding: 4px 8px; color: var(--red); }
+.node-acts .node-del .btn-ic svg { width: 14px; height: 14px; }
+
+#settings-subtabs { margin-bottom: .75rem; }
+/* Phone: one scrolling row of sub-tabs, and full-size touch targets */
+@media (max-width: 600px) {
+  #settings-subtabs { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; max-width: 100%; }
+  #settings-subtabs::-webkit-scrollbar { display: none; }
+  #settings-subtabs button { flex: 1 0 auto; justify-content: center; }
+  #settings-subtabs .tab-long { display: none; } /* Device · Web · Config · Users fit one row */
+  .pin-row { grid-template-columns: 1fr auto; }
+  .pin-row-label { grid-column: 1 / -1; margin-bottom: -2px; }
+}
+@media (pointer: coarse) {
+  #settings input[type=text], #settings input[type=password], #settings input[type=number], #settings select,
+  .setup-pins select, .pin-fields select { min-height: 44px; font-size: 16px; }
+  #settings button, .pin-fields button { min-height: 40px; }
+  .pin-inv { min-height: 44px; }
+  .pin-inv input { width: 20px; height: 20px; }
+  .node-row { min-height: 48px; }
+  .node-acts button { min-height: 36px; }
+}

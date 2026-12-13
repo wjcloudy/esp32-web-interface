@@ -3518,28 +3518,69 @@ const saveConnection = async (pins, { canMode, speed, nodeId, nodes }) => {
   const r = await fetch('/settings?' + p.toString(), { method: 'POST' });
   if (!r.ok) throw new Error(r.status === 409 ? 'a firmware update is running' : 'HTTP ' + r.status);
 };
+// Board preset picker for Settings: shows the preset the current pins match
+// (or Custom), offering only boards built on this chip
+const presetMatches = (pins, b, isCan) => {
+  const want = pinsWithPreset(pins, b, isCan);
+  return (isCan ? PIN_KEYS.can : PIN_KEYS.uart).every(k => want[k] === pins[k]);
+};
+const BoardPresetField = ({ id, boards, arch, pins, isCan, onPick }) => {
+  const list = boards.filter(b => arch && b.arch === arch);
+  if (!list.length) return null;
+  const match = list.find(b => presetMatches(pins, b, isCan));
+  return html`
+    <label class="set-field"><span class="set-label">Board <span class="set-hint">${arch === 'esp32s3' ? 'ESP32-S3' : arch === 'esp32' ? 'ESP32' : arch} boards</span></span>
+      <select id=${id} value=${match ? match.id : ''} onchange=${e => { if (e.target.value) onPick(e.target.value); }}>
+        <option value="">Custom pins</option>
+        ${list.map(b => html`<option value=${b.id}>${b.name}</option>`)}
+      </select>
+    </label>`;
+};
+// The GPIOs a field can use on this chip (all 0-48 when the chip is unknown)
+const usableGpios = (output, chip) => Array.from({ length: 49 }, (_, n) => n).filter(n => !gpioProblem(n, output, chip));
+// One pin as a dropdown of the usable GPIOs: a native picker is easy to use
+// on a phone and can't produce a pin the firmware would replace. A saved pin
+// outside the list still shows, marked, so the check can explain it.
+const PinSelect = ({ id, value, onChange, output, optional, chip, label }) => {
+  const opts = usableGpios(output, chip);
+  const v = String(value).trim();
+  const extra = v !== '' && !opts.includes(Number(v));
+  return html`
+    <select id=${id} class="pin-select" aria-label=${label} value=${v} onchange=${e => onChange(e.target.value)}>
+      ${optional && html`<option value="">Not used</option>`}
+      ${extra && html`<option value=${v}>${v} (not usable)</option>`}
+      ${opts.map(n => html`<option value=${String(n)}>${n}</option>`)}
+    </select>`;
+};
 // RX/TX for the interface, plus the optional transceiver pins for CAN.
-// `prefix` names the inputs (#<prefix>-rx-pin, #<prefix>-pwr-pin, ...).
-const PinFields = ({ pins, onChange, isCan, prefix }) => {
+// `prefix` names the controls (#<prefix>-rx-pin, #<prefix>-pwr-pin, ...).
+const PinFields = ({ pins, onChange, isCan, prefix, chip = {} }) => {
   const set = (k, v) => onChange({ ...pins, [k]: v });
   const [rxK, txK] = isCan ? ['canRx', 'canTx'] : ['uartRx', 'uartTx'];
   return html`
     <div class="pin-fields">
-      <div class="pin-pair">
-        <label>RX pin <input id=${prefix + '-rx-pin'} type="number" min="0" max="48" value=${pins[rxK]} oninput=${e => set(rxK, e.target.value)} /></label>
-        <label>TX pin <input id=${prefix + '-tx-pin'} type="number" min="0" max="48" value=${pins[txK]} oninput=${e => set(txK, e.target.value)} /></label>
+      <div class="set-grid">
+        <label class="set-field">RX pin (GPIO)
+          <${PinSelect} id=${prefix + '-rx-pin'} label="RX pin" value=${pins[rxK]} onChange=${v => set(rxK, v)} output=${false} chip=${chip} /></label>
+        <label class="set-field">TX pin (GPIO)
+          <${PinSelect} id=${prefix + '-tx-pin'} label="TX pin" value=${pins[txK]} onChange=${v => set(txK, v)} output=${true} chip=${chip} /></label>
       </div>
       ${isCan && html`
-        <p class="settings-subhead">Transceiver pins <span class="pin-opt-tag">(optional)</span></p>
-        ${[['pwr', '5V/boost pin'], ['en', 'Enable pin'], ['led', 'Activity LED']].map(([k, label]) => html`
+        <p class="settings-subhead">Transceiver pins <span class="pin-opt-tag">optional</span></p>
+        ${[['pwr', '5V / boost'], ['en', 'Enable / standby'], ['led', 'Activity LED']].map(([k, label]) => html`
           <div class="pin-row">
-            <label for=${prefix + '-' + k + '-pin'}>${label}</label>
-            <input id=${prefix + '-' + k + '-pin'} type="number" min="0" max="48" placeholder="—" value=${pins[k]} oninput=${e => set(k, e.target.value)} />
-            <label class="pin-inv"><input id=${prefix + '-' + k + '-inv'} type="checkbox" checked=${pins[k + 'Inv']} onchange=${e => set(k + 'Inv', e.target.checked)} />invert</label>
+            <label class="pin-row-label" for=${prefix + '-' + k + '-pin'}>${label}</label>
+            <${PinSelect} id=${prefix + '-' + k + '-pin'} label=${label + ' pin'} value=${pins[k]} onChange=${v => set(k, v)} output=${true} optional=${true} chip=${chip} />
+            <label class="pin-inv" title="Active LOW: drive the pin low to enable, or to light the LED">
+              <input id=${prefix + '-' + k + '-inv'} type="checkbox" checked=${pins[k + 'Inv']} disabled=${String(pins[k]).trim() === ''} onchange=${e => set(k + 'Inv', e.target.checked)} />Invert</label>
           </div>`)}
-        <p class="pin-help">Only for boards that switch the transceiver's power or standby, or have a CAN activity LED
-          (e.g. LilyGO T-CAN485: 5V pin 16, enable pin 23 inverted; CanLite: LED pin 5). Each pin is driven to its enable
-          level at boot in CAN mode, and the LED lights briefly on every frame sent; <b>invert</b> = active LOW. Leave blank if not needed.</p>`}
+        <details class="pin-about">
+          <summary>About these pins</summary>
+          <p>Only for boards that switch the CAN transceiver's power or standby, or have a CAN activity LED, e.g.
+            LilyGO T-CAN485 (5V pin 16, enable pin 23 inverted) or the CanLite (LED pin 5). A board preset sets them for you.
+            In CAN mode each pin is driven to its enable level at boot, and the LED lights briefly on every frame sent.
+            <b>Invert</b> = active LOW.</p>
+        </details>`}
     </div>`;
 };
 
@@ -3932,8 +3973,8 @@ const MqttCard = () => {
           </div>
         </div>
         <div class="mqtt-actions">
+          <span class="set-status">${msg && html`<span role=${msg.ok ? 'status' : 'alert'} class=${msg.ok ? 'mqtt-ok' : 'mqtt-err'}>${msg.text}</span>`}</span>
           <button id="mqtt-save" onclick=${() => save()} disabled=${saving}><${Icon} n="save" />${saving ? 'Saving…' : 'Save'}</button>
-          ${msg && html`<span role=${msg.ok ? 'status' : 'alert'} class=${msg.ok ? 'mqtt-ok' : 'mqtt-err'}>${msg.text}</span>`}
         </div>`}
       <p class="mqtt-help">
         Each value goes to <code>${'<prefix>/<name>'}</code>, and
@@ -3959,6 +4000,7 @@ const Settings = () => {
   // Interface pins, UART and CAN (the shared connection-pin model)
   const [pins, setPinsState] = useState(() => pinsFromInfo());
   const [pinErr, setPinErr] = useState('');
+  const [ifaceMsg, setIfaceMsg] = useState('');
   const setPins = (v) => { setPinsState(v); setPinErr(''); };
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -4186,17 +4228,42 @@ const Settings = () => {
     if (bp) setPins(pinsWithPreset(pins, bp, false));
   };
 
+  // An instant on/off setting: shown at once, put back if the device refuses
+  const saveToggle = async (key, on, apply, what) => {
+    apply(on);
+    try {
+      const r = await fetch('/settings?' + key + '=' + (on ? '1' : '0'), { method: 'POST' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+    } catch (e) { apply(!on); showToast("Couldn't change " + what + ': ' + e.message, 'error'); }
+  };
+  const saveIface = async () => {
+    const bad = pinsError(pins, canMode, { arch: boardArch, psram: boardPsram });
+    if (bad) { setPinErr(bad); return; }
+    setSaving(true);
+    try {
+      const bootNode = defaultNodeId();
+      await saveConnection(pins, { canMode, speed: canSpeed, nodeId: bootNode, nodes: state.canNodes });
+      dispatch({ type: 'SET_CAN_CONFIG', payload: { canMode, canNodeId: bootNode } });
+      if (canMode) dispatch({ type: 'SET_CAN_NODE', payload: bootNode });
+      setSavedCan({ mode: canMode, speed: canSpeed, pins });
+      setIfaceMsg(canMode ? 'Saved. CAN restarted on these settings.' : 'Saved. The UART restarted on these pins.');
+      setTimeout(() => setIfaceMsg(''), 3000);
+    } catch (e) { showToast("Couldn't save the interface settings: " + e.message, 'error'); }
+    finally { setSaving(false); }
+  };
+  const pinChip = { arch: boardArch, psram: boardPsram };
+
   if (loading) return html`<div class="tabdiv main-content" style="display:flex"><p>Loading...</p></div>`;
 
   return html`
     <div id="settings" class="tabdiv main-content" style="display:flex">
       <div class="main-left">
         <h2>Settings</h2>
-        <div id="settings-subtabs" class="seg" style="margin-bottom:.75rem">
-          <button class="page-pill ${subTab === 'device' ? 'active' : ''}" onclick=${() => pickSubTab('device')}>Device & Connection</button>
-          <button class="page-pill ${subTab === 'web' ? 'active' : ''}" onclick=${() => pickSubTab('web')}>Web Interface</button>
-          <button class="page-pill ${subTab === 'config' ? 'active' : ''}" onclick=${() => pickSubTab('config')}>Configuration</button>
-          <button id="settings-users-tab" class="page-pill ${subTab === 'users' ? 'active' : ''}" onclick=${() => pickSubTab('users')}>Users & Access</button>
+        <div id="settings-subtabs" class="seg">
+          <button class="page-pill ${subTab === 'device' ? 'active' : ''}" onclick=${() => pickSubTab('device')} aria-label="Device & Connection">Device<span class="tab-long"> & Connection</span></button>
+          <button class="page-pill ${subTab === 'web' ? 'active' : ''}" onclick=${() => pickSubTab('web')} aria-label="Web Interface">Web<span class="tab-long"> Interface</span></button>
+          <button class="page-pill ${subTab === 'config' ? 'active' : ''}" onclick=${() => pickSubTab('config')} aria-label="Configuration">Config<span class="tab-long">uration</span></button>
+          <button id="settings-users-tab" class="page-pill ${subTab === 'users' ? 'active' : ''}" onclick=${() => pickSubTab('users')} aria-label="Users & Access">Users<span class="tab-long"> & Access</span></button>
         </div>
         ${subTab === 'device' && !can('admin') && html`<p class="perm-note" id="settings-perm-note">Device settings are read-only for your account — changing them needs an <b>admin</b>.</p>`}
         <div class="settings-grid" inert=${(subTab === 'device' && !can('admin')) || undefined}>
@@ -4207,81 +4274,36 @@ const Settings = () => {
           <h3>Data Interface</h3>
           <p style="color:var(--text2);font-size:.8rem;margin:0 0 .5rem">How this module talks to the inverter.
             <button type="button" id="setup-open" class="link-btn" onclick=${openSetupGuide}>Guided setup</button></p>
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:.5rem">
-            <div class="seg" id="iface-seg">
-              <button class=${!canMode ? 'sel' : ''} onclick=${() => setCanMode(false)}>UART (Serial)</button>
-              <button class=${canMode ? 'sel' : ''} onclick=${() => setCanMode(true)}>CAN Bus</button>
-            </div>
-            <button id="iface-save" onclick=${async () => {
-              const bad = pinsError(pins, canMode, { arch: boardArch, psram: boardPsram });
-              if (bad) { setPinErr(bad); return; }
-              setSaving(true);
-              try {
-                const bootNode = defaultNodeId();
-                await saveConnection(pins, { canMode, speed: canSpeed, nodeId: bootNode, nodes: state.canNodes });
-                dispatch({ type: 'SET_CAN_CONFIG', payload: { canMode, canNodeId: bootNode } });
-                if (canMode) dispatch({ type: 'SET_CAN_NODE', payload: bootNode });
-                setSavedCan({ mode: canMode, speed: canSpeed, pins });
-                setTimeout(() => setSaving(false), 2000);
-              } catch (e) { setSaving(false); showToast("Couldn't save the interface settings: " + e.message, 'error'); }
-            }} style="font-size:.75rem;padding:4px 14px;margin-left:auto;${canDirty ? 'border-color:var(--amber);color:var(--amber)' : ''}" disabled=${saving}><${Icon} n="save" />${saving ? 'Saving...' : 'Save'}</button>
+          <div class="seg seg-wide" id="iface-seg">
+            <button class=${!canMode ? 'sel' : ''} onclick=${() => setCanMode(false)}>UART (serial)</button>
+            <button class=${canMode ? 'sel' : ''} onclick=${() => setCanMode(true)}>CAN bus</button>
           </div>
-          ${pinErr && html`<p class="auth-err" id="iface-pin-err" role="alert">${pinErr}</p>`}
-          ${canDirty && html`
-            <p style="color:var(--amber);font-size:.78rem;margin:0 0 .5rem">
-              Unsaved changes — press <b>Save</b> to apply${canMode ? '. Scanning stays disabled until then' : ''}.
-            </p>
-          `}
 
           ${!canMode && html`
-            <p class="settings-subhead">UART</p>
-            ${boardArch && html`<p style="font-size:.72rem;color:var(--text3);margin:0 0 .35rem">This build: <b>${boardArch}</b></p>`}
-            ${(() => {
-              const boards = UART_BOARD_PRESETS.filter(b => b.arch === boardArch);
-              return boards.length ? html`
-                <label style="font-size:.75rem;display:block;margin-bottom:.35rem">Board preset
-                  <select id="uart-board-preset" class="styled" style="font-size:.7rem;margin-left:6px"
-                    onchange=${e => { if (e.target.value) applyUartPreset(e.target.value); }}>
-                    <option value="">Custom / choose a board…</option>
-                    ${boards.map(b => html`<option value=${b.id}>${b.name}</option>`)}
-                  </select>
-                </label>` : '';
-            })()}
-            <${PinFields} pins=${pins} onChange=${setPins} isCan=${false} prefix="uart" />
-            ${saving && html`<p style="color:var(--accent);font-size:.75rem;margin:0 0 .25rem">Reinitializing UART…</p>`}
-            <p style="color:var(--text2);font-size:.8rem;margin:0">
-              Serial pins to the inverter/VCU. Wemos + OpenInverter/ZombieVerter use TX=3, RX=1. Press <b>Save</b> to apply.
-            </p>
+            <div class="set-grid">
+              <${BoardPresetField} id="uart-board-preset" boards=${UART_BOARD_PRESETS} arch=${boardArch} pins=${pins} isCan=${false}
+                onPick=${applyUartPreset} />
+            </div>
+            <${PinFields} pins=${pins} onChange=${setPins} isCan=${false} prefix="uart" chip=${pinChip} />
+            <p class="set-help">Serial link to the inverter or VCU. A Wemos on an OpenInverter board or ZombieVerter uses TX 3 / RX 1.</p>
           `}
 
           ${canMode && html`
-            <p class="settings-subhead">CAN Bus</p>
-            ${boardArch && html`<p style="font-size:.72rem;color:var(--text3);margin:0 0 .35rem">This build: <b>${boardArch}</b></p>`}
-            ${(() => {
-              const boards = CAN_BOARD_PRESETS.filter(b => b.arch === boardArch);
-              return boards.length ? html`
-                <label style="font-size:.75rem;display:block;margin-bottom:.35rem">Board preset
-                  <select id="can-board-preset" class="styled" style="font-size:.7rem;margin-left:6px"
-                    onchange=${e => { if (e.target.value) applyBoardPreset(e.target.value); }}>
-                    <option value="">Custom / choose a board…</option>
-                    ${boards.map(b => html`<option value=${b.id}>${b.name}</option>`)}
-                  </select>
-                </label>` : '';
-            })()}
-            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:.25rem;align-items:center">
-              <label style="font-size:.75rem">Speed <select value=${canSpeed} onchange=${e => setCanSpeed(parseInt(e.target.value))} class="styled" style="font-size:.7rem">
-                  <option value="0">125k</option>
-                  <option value="1">250k</option>
-                  <option value="2">500k</option>
+            <div class="set-grid">
+              <${BoardPresetField} id="can-board-preset" boards=${CAN_BOARD_PRESETS} arch=${boardArch} pins=${pins} isCan=${true}
+                onPick=${applyBoardPreset} />
+              <label class="set-field">Bus speed
+                <select id="can-speed" value=${canSpeed} onchange=${e => setCanSpeed(parseInt(e.target.value))}>
+                  <option value="0">125 kbps</option>
+                  <option value="1">250 kbps</option>
+                  <option value="2">500 kbps</option>
                 </select>
               </label>
             </div>
-            <${PinFields} pins=${pins} onChange=${setPins} isCan=${true} prefix="can" />
+            <${PinFields} pins=${pins} onChange=${setPins} isCan=${true} prefix="can" chip=${pinChip} />
 
-            <p class="settings-subhead">CAN Devices</p>
-            <p style="color:var(--text2);font-size:.78rem;margin:0 0 .5rem">
-              Found nodes are stored with the next <b>Save</b>; the <b>default</b> node is selected at boot.
-            </p>
+            <p class="settings-subhead">CAN devices</p>
+            <p class="set-help" style="margin-top:0">Tap a device to talk to it now. The <b>default</b> one is selected at boot. Found devices are kept with the next <b>Save</b>.</p>
             <div style="display:flex;gap:6px;margin-bottom:.5rem">
               <button id="can-scan-btn" onclick=${async () => {
                 setScanState('scanning');
@@ -4311,25 +4333,41 @@ const Settings = () => {
               }} style="font-size:.75rem;padding:4px 12px"><${Icon} n="plus" />Add node</button>
             </div>
             ${state.canNodes.length > 0 && html`
-              <div style="display:flex;flex-direction:column;gap:3px">
+              <div class="node-list">
                 ${state.canNodes.map(n => html`
-                  <div onclick=${() => {
-                    dispatch({ type: 'SET_CAN_NODE', payload: n.nodeId });
-                    fetch('/set-can-node?id=' + n.nodeId).catch(() => {});
-                  }} style="display:flex;align-items:center;gap:8px;padding:3px 6px;cursor:pointer;background:${n.nodeId === state.canActiveNodeId ? 'var(--accent-glow)' : 'var(--surface2)'};border-radius:var(--radius-xs);font-size:.75rem">
-                    <span style="font-weight:600;min-width:60px">Node #${n.nodeId}${n.nodeId === state.canActiveNodeId ? ' ●' : ''}</span>
-                    ${n.serial ? html`<span style="color:var(--text3);font-size:.7rem">s/n ${n.serial}</span>` : null}
-                    ${n.default
-                      ? html`<span class="pill info" style="font-size:.55rem;padding:1px 8px;margin-left:auto">default</span>`
-                      : html`<button onclick=${e => { e.stopPropagation(); dispatch({ type: 'SET_DEFAULT_NODE', payload: n.nodeId }); }}
-                          style="font-size:.6rem;padding:1px 6px;margin-left:auto" title="Boot with this node selected">set default</button>`}
-                    <button onclick=${e => { e.stopPropagation(); dispatch({ type: 'REMOVE_CAN_NODE', payload: n.nodeId }); }} style="font-size:.65rem;padding:2px 6px;color:var(--red)">×</button>
+                  <div class=${'node-row' + (n.nodeId === state.canActiveNodeId ? ' active' : '')} role="button" tabindex="0"
+                    onkeydown=${e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.currentTarget.click(); } }}
+                    aria-pressed=${n.nodeId === state.canActiveNodeId ? 'true' : 'false'}
+                    onclick=${() => {
+                      dispatch({ type: 'SET_CAN_NODE', payload: n.nodeId });
+                      fetch('/set-can-node?id=' + n.nodeId).catch(() => showToast("Couldn't switch to node " + n.nodeId, 'error'));
+                    }}>
+                    <span class="node-name">Node ${n.nodeId}${n.name ? ' · ' + n.name : ''}</span>
+                    ${n.serial ? html`<span class="node-sn">s/n ${n.serial}</span>` : null}
+                    <span class="node-acts">
+                      ${n.default
+                        ? html`<span class="pill info">default</span>`
+                        : html`<button class="node-def" onclick=${e => { e.stopPropagation(); dispatch({ type: 'SET_DEFAULT_NODE', payload: n.nodeId }); }}
+                            title="Boot with this node selected">Set default</button>`}
+                      <button class="node-del" aria-label=${'Remove node ' + n.nodeId} title="Remove"
+                        onclick=${e => { e.stopPropagation(); dispatch({ type: 'REMOVE_CAN_NODE', payload: n.nodeId }); }}><${Icon} n="x" /></button>
+                    </span>
                   </div>
                 `)}
               </div>
             `}
-            ${state.canNodes.length === 0 && html`<p style="color:var(--text3);font-size:.75rem">No devices configured. Scan the bus or add a node manually.</p>`}
+            ${state.canNodes.length === 0 && html`<p class="set-help">No devices yet. Scan the bus, or add one by its node ID.</p>`}
           `}
+          <div class="set-actions">
+            <span class=${'set-status' + (pinErr ? ' bad' : canDirty ? ' dirty' : '')} id="iface-status" role=${pinErr ? 'alert' : 'status'}>
+              ${pinErr ? html`<span id="iface-pin-err">${pinErr}</span>`
+                : saving ? 'Saving…'
+                : ifaceMsg ? ifaceMsg
+                : canDirty ? (canMode ? 'Unsaved changes. Scanning works once they are saved.' : 'Unsaved changes')
+                : ''}
+            </span>
+            <button id="iface-save" class=${canDirty ? 'primary' : ''} onclick=${saveIface} disabled=${saving}><${Icon} n="save" />Save</button>
+          </div>
         </div>
 
         <div class="dash-box compact">
@@ -4346,25 +4384,31 @@ const Settings = () => {
               not login credentials — password-manager overlays also render
               in the wrong place inside this CSS multi-column layout
               (offset positions report pre-fragmentation coordinates) */ ''}
-          <p class="settings-subhead">Access Point — created by this module</p>
-          <div style="display:flex;flex-direction:column;gap:6px;max-width:350px;margin-bottom:.85rem">
-            <label style="font-size:.8rem">SSID: <input type="text" value=${apSSID} oninput=${e => setApSSID(e.target.value)} style="width:100%" autocomplete="off" data-lpignore="true" data-1p-ignore /></label>
-            <label style="font-size:.8rem">Passphrase: <input type="text" value=${apPW} oninput=${e => setApPW(e.target.value)} style="width:100%" minlength="8" autocomplete="off" data-lpignore="true" data-1p-ignore /></label>
-            <button onclick=${() => saveWiFi('ap')} style="align-self:flex-start;font-size:.75rem;padding:4px 12px"><${Icon} n="save" />Save AP settings</button>
+          <p class="settings-subhead">Access point — this module's own network</p>
+          <div class="set-stack">
+            <label class="set-field">Network name (SSID)
+              <input id="ap-ssid" type="text" value=${apSSID} oninput=${e => setApSSID(e.target.value)} autocomplete="off" data-lpignore="true" data-1p-ignore /></label>
+            <label class="set-field"><span class="set-label">Password <span class="set-hint">8 characters or more</span></span>
+              <input id="ap-pw" type="text" value=${apPW} oninput=${e => setApPW(e.target.value)} minlength="8" autocomplete="off" data-lpignore="true" data-1p-ignore /></label>
+            <div class="set-actions"><span class="set-status"></span>
+              <button id="ap-save" onclick=${() => saveWiFi('ap')}><${Icon} n="save" />Save access point</button></div>
           </div>
-          <p class="settings-subhead">Station — join an existing network</p>
-          <div style="display:flex;flex-direction:column;gap:6px;max-width:350px">
-            <label style="font-size:.8rem">Network SSID: <input type="text" value=${staSSID} oninput=${e => setStaSSID(e.target.value)} style="width:100%" autocomplete="off" data-lpignore="true" data-1p-ignore /></label>
-            <label style="font-size:.8rem">Passphrase: <input type="text" value=${staPW} oninput=${e => setStaPW(e.target.value)} style="width:100%" autocomplete="off" data-lpignore="true" data-1p-ignore /></label>
-            <button onclick=${() => saveWiFi('sta')} style="align-self:flex-start;font-size:.75rem;padding:4px 12px"><${Icon} n="save" />Save station settings</button>
+          <p class="settings-subhead">Station — join your network</p>
+          <div class="set-stack">
+            <label class="set-field">Network name (SSID)
+              <input id="sta-ssid" type="text" value=${staSSID} oninput=${e => setStaSSID(e.target.value)} autocomplete="off" data-lpignore="true" data-1p-ignore /></label>
+            <label class="set-field">Password
+              <input id="sta-pw" type="text" value=${staPW} oninput=${e => setStaPW(e.target.value)} autocomplete="off" data-lpignore="true" data-1p-ignore /></label>
+            <div class="set-actions"><span class="set-status"></span>
+              <button id="sta-save" onclick=${() => saveWiFi('sta')}><${Icon} n="save" />Save station</button></div>
           </div>
-          ${wifiMsg && html`<p style="color:var(--accent);font-size:.78rem;font-weight:600;margin:.5rem 0 0">${wifiMsg}</p>`}
-          <p class="settings-subhead">Access Point Fallback</p>
-          <div style="max-width:350px">
+          ${wifiMsg && html`<p class="set-msg" id="wifi-msg" role="status">${wifiMsg}</p>`}
+          <p class="settings-subhead">Access point fallback</p>
+          <div class="set-stack">
             <${ToggleRow} label="Access point only as fallback" checked=${apFb}
-              onChange=${v => { setApFb(v); fetch('/settings?ap_fallback=' + (v ? '1' : '0'), { method: 'POST' }).catch(() => {}); }} />
+              onChange=${v => saveToggle('ap_fallback', v, setApFb, 'the access point fallback')} />
           </div>
-          <p style="font-size:.72rem;color:var(--text3);margin:.35rem 0 0;max-width:350px">
+          <p class="set-help">
             Stops the access point broadcasting while the station connection is up, and brings it
             back automatically if that connection drops. Anyone already connected through the AP
             is never kicked. ${wifiStatus && html`<b>AP is ${wifiStatus.ap_active ? 'broadcasting' + (wifiStatus.ap_clients ? ' (' + wifiStatus.ap_clients + ' client' + (wifiStatus.ap_clients > 1 ? 's' : '') + ')' : '') : 'off — fallback armed'}.</b>`}
@@ -4373,14 +4417,14 @@ const Settings = () => {
 
         <div class="dash-box compact">
           <h3>Device Name</h3>
-          <p style="color:var(--text2);font-size:.8rem;margin:0 0 .5rem">A friendly name for this module — shown in the sidebar and the browser tab, and used as its network hostname.</p>
-          <div style="display:flex;gap:8px;max-width:350px">
-            <input id="dev-name" type="text" value=${devName} maxlength="32" placeholder="e.g. Landy"
-              oninput=${e => setDevName(e.target.value)} style="flex:1" autocomplete="off" data-lpignore="true" data-1p-ignore />
-            <button onclick=${saveDevName} style="font-size:.75rem;padding:4px 14px;white-space:nowrap"><${Icon} n="save" />Save</button>
+          <p class="set-help" style="margin-top:0">Shown in the sidebar and the browser tab, and used as the module's network hostname.</p>
+          <div class="set-inline">
+            <input id="dev-name" type="text" aria-label="Device name" value=${devName} maxlength="32" placeholder="e.g. Landy"
+              oninput=${e => setDevName(e.target.value)} autocomplete="off" data-lpignore="true" data-1p-ignore />
+            <button onclick=${saveDevName}><${Icon} n="save" />Save</button>
           </div>
-          ${devMsg && html`<p id="dev-name-msg" style="color:var(--accent);font-size:.78rem;font-weight:600;margin:.5rem 0 0">${devMsg}</p>`}
-          <p style="font-size:.72rem;color:var(--text3);margin:.35rem 0 0;max-width:350px">The hostname (<b>${(devName.trim().toLowerCase().replace(/[^a-z0-9 _-]/g, '').replace(/[ _]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'inverter')}.local</b>) applies after the next reboot.</p>
+          ${devMsg && html`<p id="dev-name-msg" class="set-msg" role="status">${devMsg}</p>`}
+          <p class="set-help">The hostname (<b>${(devName.trim().toLowerCase().replace(/[^a-z0-9 _-]/g, '').replace(/[ _]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'inverter')}.local</b>) applies after the next reboot.</p>
         </div>
 
         ${serialInfo && serialInfo.available && html`
@@ -4398,14 +4442,14 @@ const Settings = () => {
         ${sdInfo && sdInfo.available && html`
         <div class="dash-box compact" id="sd-card-box">
           <h3>SD Card</h3>
-          <div style="max-width:350px">
+          <div class="set-stack">
             <${ToggleRow} label="Probe for an SD card at boot" checked=${sdInfo.enabled}
-              onChange=${v => { setSdInfo({ ...sdInfo, enabled: v }); fetch('/settings?sd_enabled=' + (v ? '1' : '0'), { method: 'POST' }).catch(() => {}); }} />
+              onChange=${v => saveToggle('sd_enabled', v, on => setSdInfo(i => ({ ...i, enabled: on })), 'SD card probing')} />
           </div>
-          <p id="sd-card-help" style="font-size:.72rem;color:var(--text3);margin:.35rem 0 0;max-width:350px">
-            Off by default. Turn on if your board has an SD card wired to the SDIO pins (for data logging),
-            then reboot; leave it off on boards without one (e.g. Wemos D1 Mini ESP32), which can hang probing for it.
-            Applies after the next reboot.
+          <p id="sd-card-help" class="set-help">
+            Off by default. Turn it on if your board has an SD card wired to the SDIO pins, for data logging.
+            Leave it off on boards without one (e.g. Wemos D1 Mini ESP32), which can hang probing for it.
+            Applies after the next reboot.${' '}
             <b>${!sdInfo.probed ? 'Not probed at this boot.' : sdInfo.card ? 'Card detected.' : 'No card detected.'}</b>
           </p>
         </div>`}
@@ -7500,6 +7544,7 @@ const SetupGuide = ({ info, onDone, onSaved }) => {
   // The shared connection-pin model, starting from what's saved; a preset
   // fills its interface's pins, Custom pins edits them
   const [pins, setPins] = useState(() => pinsFromInfo(info));
+  const chip = { arch, psram: info.psram === true };
   // 0/1/2 = 125/250/500 kbps; a rerun starts from the saved speed
   const [speed, setSpeed] = useState(() => ([0, 1, 2].includes(info.can_speed) ? info.can_speed : 2));
   const [busy, setBusy] = useState(false);
@@ -7531,7 +7576,7 @@ const SetupGuide = ({ info, onDone, onSaved }) => {
     if (step === 2) {
       if (!board) { setErr('Pick your board, or Custom pins.'); return; }
       if (board === 'custom') {
-        const bad = pinsError(pins, isCan, { arch, psram: info.psram === true });
+        const bad = pinsError(pins, isCan, chip);
         if (bad) { setErr(bad); return; }
       }
     }
@@ -7608,7 +7653,7 @@ const SetupGuide = ({ info, onDone, onSaved }) => {
       <p class="setup-lead">${presets.length ? 'Pick your board. Only boards built on this chip are listed.' : 'Enter the pins your board uses.'}</p>
       ${presets.map(b => html`<${SetupOption} id=${'setup-b-' + b.id} sel=${board === b.id} title=${b.name} sub=${presetPins(b, isCan)} onClick=${() => pickBoard(b.id)} />`)}
       <${SetupOption} id="setup-b-custom" sel=${board === 'custom'} title="Custom pins" sub=${isCan ? 'Enter the CAN RX and TX pins, and any transceiver pins' : 'Enter the UART RX and TX pins'} onClick=${() => pickBoard('custom')} />
-      ${board === 'custom' && html`<${PinFields} pins=${pins} onChange=${p => { setPins(p); setErr(''); }} isCan=${isCan} prefix="setup" />`}`}
+      ${board === 'custom' && html`<${PinFields} pins=${pins} onChange=${p => { setPins(p); setErr(''); }} isCan=${isCan} prefix="setup" chip=${chip} />`}`}
     ${step === 3 && html`
       <p class="setup-lead">${preset ? preset.name : 'Custom pins'}: ${presetPins(pinsAsBoard(pins, isCan), isCan)}</p>
       ${isCan ? html`

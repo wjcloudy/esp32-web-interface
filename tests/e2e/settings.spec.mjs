@@ -44,8 +44,10 @@ test.describe('Settings tab', () => {
     await preset.selectOption({ label: 'Wemos + OpenInverter (TX3 / RX1)' });
     await expect(page.locator('#uart-rx-pin')).toHaveValue('1');
     await expect(page.locator('#uart-tx-pin')).toHaveValue('3');
+    await expect(preset).toHaveValue('wemos-oi'); // the board the pins match
     // Tweak one and save via the interface Save button
-    await page.locator('#uart-tx-pin').fill('17');
+    await page.locator('#uart-tx-pin').selectOption('17');
+    await expect(preset).toHaveValue(''); // now Custom pins
     await page.locator('#iface-save').click();
     await expect.poll(async () => (await mock.state()).settings.uart_tx_pin).toBe(17);
     expect((await mock.state()).settings.uart_rx_pin).toBe(1);
@@ -106,7 +108,7 @@ test.describe('Settings tab', () => {
     await scan.click();
     await expect(scan).toContainText('Found 1 device(s)');
     // Editing a CAN parameter dirties the config again -> scan re-disabled
-    await page.locator('#settings label', { hasText: 'RX Pin' }).locator('input').fill('7');
+    await page.locator('#can-rx-pin').selectOption('13');
     await expect(scan).toBeDisabled();
   });
 
@@ -128,26 +130,68 @@ test.describe('Settings tab', () => {
     const s = (await mock.state()).settings;
     expect(s).toMatchObject({ can_rx_pin: 26, can_tx_pin: 27, can_en_pin: 23, can_en_inv: true, can_pwr_inv: false });
     // Blank enable pin round-trips as unused (-1)
-    await page.locator('#can-en-pin').fill('');
+    await page.locator('#can-en-pin').selectOption('');
     await page.locator('#iface-save').click();
     await expect.poll(async () => (await mock.state()).settings.can_en_pin).toBe(-1);
   });
 
-  test('the interface Save refuses pins the firmware would replace, and saves nothing', async ({ page, mock }) => {
+  test('pin dropdowns offer only the pins this chip can use for each job', async ({ page, mock }) => {
     await openApp(page, mock);
     await gotoTab(page, 'Settings');
-    await page.locator('.seg button', { hasText: 'CAN Bus' }).click();
-    // The same pin editor as the guided setup
+    await page.locator('.seg button', { hasText: 'CAN bus' }).click();
     await expect(page.locator('#can-rx-pin')).toHaveValue('4');
-    await page.locator('#can-led-pin').fill('8'); // flash pin on a classic ESP32
+    const values = (sel) => page.locator(sel + ' option').evaluateAll(os => os.map(o => o.value));
+    const rx = await values('#can-rx-pin'), tx = await values('#can-tx-pin'), led = await values('#can-led-pin');
+    expect(rx).not.toContain('8'); // flash pin (classic ESP32)
+    expect(rx).not.toContain('20'); // no such GPIO
+    expect(rx).toContain('35'); // input-only: fine for RX
+    expect(tx).not.toContain('35'); // ...but can't drive TX
+    expect(led[0]).toBe(''); // optional pins start with "Not used"
+    expect(led).not.toContain('36');
+    // Invert only applies to a pin that's in use
+    await expect(page.locator('#can-led-inv')).toBeDisabled();
+    await page.locator('#can-led-pin').selectOption('2');
+    await expect(page.locator('#can-led-inv')).toBeEnabled();
+  });
+
+  test('Save refuses two jobs on one pin, and sends nothing', async ({ page, mock }) => {
+    await openApp(page, mock);
+    await gotoTab(page, 'Settings');
+    await page.locator('.seg button', { hasText: 'CAN bus' }).click();
+    await page.locator('#can-led-pin').selectOption('5'); // the TX pin
     await page.locator('#iface-save').click();
-    await expect(page.locator('#iface-pin-err')).toHaveText('Activity LED (GPIO 8) is wired to the flash chip. Pick another pin.');
+    await expect(page.locator('#iface-pin-err')).toHaveText("TX pin and Activity LED can't both use GPIO 5.");
     expect((await mock.state()).settings.can_mode).toBe(false); // nothing was sent
-    await page.locator('#can-led-pin').fill('2');
+    await page.locator('#can-led-pin').selectOption('2');
     await expect(page.locator('#iface-pin-err')).toHaveCount(0); // editing clears it
     await page.locator('#iface-save').click();
     await expect.poll(async () => (await mock.state()).settings.can_led_pin).toBe(2);
     expect((await mock.state()).settings.can_mode).toBe(true);
+    await expect(page.locator('#iface-status')).toContainText('Saved');
+  });
+
+  test("a saved pin the chip can't use shows as such and must be changed", async ({ page, mock }) => {
+    // e.g. one saved by an older version that didn't check
+    await page.route(/\/settings$/, async r => {
+      if (r.request().method() !== 'GET') return r.continue();
+      const res = await r.fetch();
+      r.fulfill({ response: res, json: { ...(await res.json()), uart_tx_pin: 35 } });
+    });
+    await openApp(page, mock);
+    await gotoTab(page, 'Settings');
+    await expect(page.locator('#uart-tx-pin option:checked')).toHaveText('35 (not usable)');
+    await page.locator('#iface-save').click();
+    await expect(page.locator('#iface-pin-err')).toHaveText('TX pin (GPIO 35) can only be an input on this chip. Pick another pin.');
+  });
+
+  test('instant toggles are put back when the device refuses them', async ({ page, mock }) => {
+    await page.route('**/settings?ap_fallback=*', r => r.fulfill({ status: 500, body: 'nope' }));
+    await openApp(page, mock);
+    await gotoTab(page, 'Settings');
+    const row = page.locator('.toggle-row', { hasText: 'Access point only as fallback' });
+    await row.click();
+    await expect(page.locator('#oi-toasts .oi-toast')).toContainText("Couldn't change the access point fallback");
+    await expect(row.locator('input')).not.toBeChecked();
   });
 
   test('board presets are filtered to the device architecture', async ({ page, mock }) => {
@@ -321,19 +365,19 @@ test.describe('Settings tab', () => {
   test('WiFi station and AP settings post to /wifi', async ({ page, mock }) => {
     await openApp(page, mock);
     await gotoTab(page, 'Settings');
-    const ssid = page.locator('label', { hasText: 'Network SSID:' }).locator('input');
+    const ssid = page.locator('#sta-ssid');
     await expect(ssid).toHaveValue('mocknet'); // parsed from the templated wifi.html
     await ssid.fill('garage');
-    await page.locator('label', { hasText: 'Passphrase:' }).nth(1).locator('input').fill('secret-pass');
-    await page.locator('button', { hasText: 'Save station settings' }).click();
+    await page.locator('#sta-pw').fill('secret-pass');
+    await page.locator('#sta-save').click();
     await expect(page.locator('#settings')).toContainText('Station settings saved');
     await expect.poll(async () => (await mock.state()).wifi.staSSID).toBe('garage');
 
-    const ap = page.locator('label', { hasText: /^SSID:/ }).locator('input');
+    const ap = page.locator('#ap-ssid');
     await expect(ap).toHaveValue('inverter');
     await ap.fill('inverter-2');
-    await page.locator('label', { hasText: 'Passphrase:' }).first().locator('input').fill('longenough');
-    await page.locator('button', { hasText: 'Save AP settings' }).click();
+    await page.locator('#ap-pw').fill('longenough');
+    await page.locator('#ap-save').click();
     await expect.poll(async () => (await mock.state()).wifi.apSSID).toBe('inverter-2');
   });
 
@@ -341,9 +385,9 @@ test.describe('Settings tab', () => {
   test('a too-short AP passphrase reports the device rejection', async ({ page, mock }) => {
     await openApp(page, mock);
     await gotoTab(page, 'Settings');
-    await page.locator('label', { hasText: 'Passphrase:' }).first().locator('input').fill('short');
-    await page.locator('button', { hasText: 'Save AP settings' }).click();
-    await expect(page.locator('#settings')).toContainText(/failed|8\+ characters/i);
+    await page.locator('#ap-pw').fill('short');
+    await page.locator('#ap-save').click();
+    await expect(page.locator('#wifi-msg')).toContainText(/failed|8\+ characters/i);
     await expect(page.locator('#settings')).not.toContainText('AP settings saved');
   });
 });

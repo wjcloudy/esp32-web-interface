@@ -62,26 +62,22 @@ test.describe('First-run connection setup', () => {
     expect(nodes).toEqual([expect.objectContaining({ nodeId: 1, default: true })]);
   });
 
-  test('custom pins are checked before moving on, as the firmware would', async ({ page, mock }) => {
+  test('custom pins offer only usable GPIOs and refuse one pin for two jobs', async ({ page, mock }) => {
     await mock.fresh();
     await openApp(page, mock);
     await page.locator('#setup-next').click();
     await page.locator('#setup-b-custom').click();
-    const err = card(page).locator('.auth-err');
-    const tryPins = async (rx, tx) => {
-      await page.locator('#setup-rx-pin').fill(rx);
-      await page.locator('#setup-tx-pin').fill(tx);
-      await page.locator('#setup-next').click();
-    };
-    await tryPins('3', '3');
-    await expect(err).toHaveText("RX pin and TX pin can't both use GPIO 3.");
-    await tryPins('3', '60');
-    await expect(err).toHaveText('TX pin (GPIO 60) is not a GPIO number. Pick another pin.');
-    await tryPins('3', '7'); // classic ESP32 flash pin: would crash the board
-    await expect(err).toHaveText('TX pin (GPIO 7) is wired to the flash chip. Pick another pin.');
-    await tryPins('3', '35'); // input-only: the firmware would swap in its default TX
-    await expect(err).toHaveText('TX pin (GPIO 35) can only be an input on this chip. Pick another pin.');
-    await tryPins('35', '1'); // fine as an input
+    const values = (sel) => page.locator(sel + ' option').evaluateAll(os => os.map(o => o.value));
+    expect(await values('#setup-tx-pin')).not.toContain('7'); // flash pin: would crash the board
+    expect(await values('#setup-tx-pin')).not.toContain('35'); // input-only
+    expect(await values('#setup-rx-pin')).toContain('35');
+    await page.locator('#setup-rx-pin').selectOption('3');
+    await page.locator('#setup-tx-pin').selectOption('3');
+    await page.locator('#setup-next').click();
+    await expect(card(page).locator('.auth-err')).toHaveText("RX pin and TX pin can't both use GPIO 3.");
+    await page.locator('#setup-rx-pin').selectOption('35');
+    await page.locator('#setup-tx-pin').selectOption('1');
+    await page.locator('#setup-next').click();
     await expect(card(page)).toContainText('Custom pins: RX 35 · TX 1');
   });
 
@@ -93,19 +89,17 @@ test.describe('First-run connection setup', () => {
     await expect(page.locator('#setup-pwr-pin')).toHaveCount(0); // presets set these themselves
     await page.locator('#setup-b-custom').click();
     await expect(page.locator('#setup-rx-pin')).toHaveValue('4');
-    await expect(page.locator('#setup-pwr-pin')).toHaveValue(''); // fresh board: unused
-    await page.locator('#setup-rx-pin').fill('26');
-    await page.locator('#setup-tx-pin').fill('27');
-    await page.locator('#setup-pwr-pin').fill('16');
-    await page.locator('#setup-en-pin').fill('36'); // input-only: can't drive the standby line
-    await page.locator('#setup-next').click();
-    await expect(card(page).locator('.auth-err')).toHaveText('Enable pin (GPIO 36) can only be an input on this chip. Pick another pin.');
-    await page.locator('#setup-en-pin').fill('23');
+    await expect(page.locator('#setup-pwr-pin')).toHaveValue(''); // fresh board: not used
+    expect(await page.locator('#setup-en-pin option').evaluateAll(os => os.map(o => o.value))).not.toContain('36'); // input-only
+    await page.locator('#setup-rx-pin').selectOption('26');
+    await page.locator('#setup-tx-pin').selectOption('27');
+    await page.locator('#setup-pwr-pin').selectOption('16');
+    await page.locator('#setup-en-pin').selectOption('23');
     await page.locator('#setup-en-inv').check();
-    await page.locator('#setup-led-pin').fill('27');
+    await page.locator('#setup-led-pin').selectOption('27');
     await page.locator('#setup-next').click();
     await expect(card(page).locator('.auth-err')).toHaveText("TX pin and Activity LED can't both use GPIO 27.");
-    await page.locator('#setup-led-pin').fill('2');
+    await page.locator('#setup-led-pin').selectOption('2');
     await page.locator('#setup-led-inv').check();
     await page.locator('#setup-next').click();
     await expect(card(page)).toContainText('Custom pins: RX 26 · TX 27 · power 16 · standby 23 · LED 2');
@@ -130,17 +124,19 @@ test.describe('First-run connection setup', () => {
     await expect(page.locator('#setup-en-inv')).toBeChecked();
   });
 
-  test('an ESP32-S3 board gets its own pin rules', async ({ page, mock }) => {
+  test('an ESP32-S3 board gets its own pin list', async ({ page, mock }) => {
     await mock.fresh();
     await fetch(mock.url + '/__test/set-arch?a=esp32s3'); // after fresh(), which resets the settings
     await openApp(page, mock);
     await page.locator('#setup-next').click();
     await page.locator('#setup-b-custom').click();
-    await page.locator('#setup-rx-pin').fill('23'); // no GPIO 22-25 on the S3
-    await page.locator('#setup-tx-pin').fill('43');
-    await page.locator('#setup-next').click();
-    await expect(card(page).locator('.auth-err')).toHaveText("RX pin (GPIO 23) doesn't exist on this chip. Pick another pin.");
-    await page.locator('#setup-rx-pin').fill('44');
+    const rx = await page.locator('#setup-rx-pin option').evaluateAll(os => os.map(o => o.value));
+    expect(rx).not.toContain('23'); // no GPIO 22-25 on the S3
+    expect(rx).not.toContain('27'); // flash
+    expect(rx).toContain('35'); // input-only on a classic ESP32, a normal pin on the S3
+    expect(rx).toContain('44');
+    await page.locator('#setup-rx-pin').selectOption('44');
+    await page.locator('#setup-tx-pin').selectOption('43');
     await page.locator('#setup-next').click();
     await expect(card(page)).toContainText('Custom pins: RX 44 · TX 43');
   });
@@ -177,8 +173,8 @@ test.describe('First-run connection setup', () => {
     // The saved transceiver pins are in the fields, ready to keep
     await expect(page.locator('#setup-pwr-pin')).toHaveValue('16');
     await expect(page.locator('#setup-led-pin')).toHaveValue('2');
-    await page.locator('#setup-rx-pin').fill('26');
-    await page.locator('#setup-tx-pin').fill('25');
+    await page.locator('#setup-rx-pin').selectOption('26');
+    await page.locator('#setup-tx-pin').selectOption('25');
     await page.locator('#setup-next').click();
     await expect(page.locator('#setup-speed button.sel')).toHaveText('250 kbps');
     await page.locator('#setup-run').click();
