@@ -4850,15 +4850,19 @@ const DASH_ACTIONS = [
   { id: 'resetinv', label: 'Reboot Inverter', icon: 'rotate', need: 'operator' },
   { id: 'reboot', label: 'Reboot ESP32', icon: 'power', need: 'admin' },
 ];
-// The Dashboard as it was before widgets, rebuilt from tiles
+// The default Dashboard, built from tiles. Cells are square and a row is a
+// tenth of the page width (~160px at 1920), so the layout stays 5 rows deep
+// to fit a typical laptop/1080p screen without scrolling: status + messages,
+// the action buttons, then the command terminal beside the CAN sender.
+// Every tile scales its content to the cell, so none needs more than this.
 function defaultDashboardPage() {
   return {
     id: DASH_PAGE_ID, name: 'Dashboard', layout: 'stack', items: [
-      { type: 'status', x: 0, y: 0, w: 6, h: 3 },
-      { type: 'messages', x: 6, y: 0, w: 4, h: 3 },
-      { type: 'terminal', x: 0, y: 3, w: 10, h: 3 },
-      { type: 'actions', x: 0, y: 6, w: 10, h: 1 },
-      { type: 'cansend', x: 0, y: 7, w: 10, h: 2 },
+      { type: 'status', x: 0, y: 0, w: 6, h: 2 },
+      { type: 'messages', x: 6, y: 0, w: 4, h: 2 },
+      { type: 'terminal', x: 0, y: 3, w: 6, h: 2 },
+      { type: 'actions', x: 0, y: 2, w: 10, h: 1 },
+      { type: 'cansend', x: 6, y: 3, w: 4, h: 2 },
     ],
   };
 }
