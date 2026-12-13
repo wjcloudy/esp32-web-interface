@@ -3437,6 +3437,112 @@ const UART_BOARD_PRESETS = [
   { id: 'esp32-uart0', name: 'ESP32 default UART0 (TX1 / RX3)', arch: 'esp32', rx: 3, tx: 1 },
 ];
 
+// ==================== Connection pins ====================
+// One model, check, request and editor for the interface pins, shared by
+// Settings → Data Interface and the guided setup, so both offer the same
+// fields and refuse the same pins. Pin fields are strings while editing
+// ('' = unused, for the optional transceiver pins).
+const pinStr = (v, dflt) => (typeof v === 'number' && v >= 0 ? String(v) : dflt);
+const pinsFromInfo = (d = {}) => ({
+  uartRx: pinStr(d.uart_rx_pin, '1'), uartTx: pinStr(d.uart_tx_pin, '3'),
+  canRx: pinStr(d.can_rx_pin, '4'), canTx: pinStr(d.can_tx_pin, '5'),
+  pwr: pinStr(d.can_pwr_pin, ''), pwrInv: d.can_pwr_inv === true,
+  en: pinStr(d.can_en_pin, ''), enInv: d.can_en_inv === true,
+  led: pinStr(d.can_led_pin, ''), ledInv: d.can_led_inv === true,
+});
+// A board preset sets every pin of its interface: a CAN preset without a
+// power, enable or LED pin clears that field
+const pinsWithPreset = (pins, b, isCan) => (isCan ? {
+  ...pins, canRx: String(b.rx), canTx: String(b.tx),
+  pwr: pinStr(b.pwr, ''), pwrInv: !!b.pwrInv,
+  en: pinStr(b.en, ''), enInv: !!b.enInv,
+  led: pinStr(b.led, ''), ledInv: !!b.ledInv,
+} : { ...pins, uartRx: String(b.rx), uartTx: String(b.tx) });
+const PIN_KEYS = { uart: ['uartRx', 'uartTx'], can: ['canRx', 'canTx', 'pwr', 'pwrInv', 'en', 'enInv', 'led', 'ledInv'] };
+// Unsaved pin edits: the UART pins always count, the CAN ones in CAN mode
+const pinsDiffer = (a, b, isCan) => PIN_KEYS.uart.concat(isCan ? PIN_KEYS.can : []).some(k => a[k] !== b[k]);
+// The firmware's usableGpio(): it replaces a pin that doesn't exist on the
+// chip, is wired to the flash (or the S3's octal PSRAM), or is input-only
+// where it must drive an output, so the form refuses those instead of
+// showing pins the board won't use. `chip` = { arch, psram } from /settings.
+const gpioProblem = (n, output, chip) => {
+  if (!Number.isInteger(n) || n < 0 || n > 48) return 'is not a GPIO number';
+  if (chip.arch === 'esp32') {
+    if (n > 39 || [20, 24, 28, 29, 30, 31].includes(n)) return "doesn't exist on this chip";
+    if (n >= 6 && n <= 11) return 'is wired to the flash chip';
+    if (output && n >= 34) return 'can only be an input on this chip';
+  } else if (chip.arch === 'esp32s3') {
+    if (n >= 22 && n <= 25) return "doesn't exist on this chip";
+    if (n >= 26 && n <= (chip.psram ? 37 : 32)) return chip.psram ? 'is wired to the flash or PSRAM chip' : 'is wired to the flash chip';
+  }
+  return null;
+};
+// The first problem with the interface's pins, as a sentence, or null
+const pinsError = (pins, isCan, chip) => {
+  const [rxK, txK] = isCan ? ['canRx', 'canTx'] : ['uartRx', 'uartTx'];
+  const fields = [['RX pin', rxK, false, true], ['TX pin', txK, true, true]]
+    .concat(isCan ? [['5V/boost pin', 'pwr', true, false], ['Enable pin', 'en', true, false], ['Activity LED', 'led', true, false]] : []);
+  const used = [];
+  for (const [label, k, output, required] of fields) {
+    const v = String(pins[k]).trim();
+    if (v === '') { if (required) return 'Enter the RX and TX pins.'; continue; }
+    const n = Number(v);
+    const p = gpioProblem(n, output, chip);
+    if (p) return label + ' (GPIO ' + v + ') ' + p + '. Pick another pin.';
+    const twin = used.find(u => u.n === n);
+    if (twin) return twin.label + ' and ' + label + " can't both use GPIO " + n + '.';
+    used.push({ label, n });
+  }
+  return null;
+};
+// Pin fields as a board-style summary (numbers; optional ones null if unused)
+const pinsAsBoard = (pins, isCan) => {
+  const opt = (v) => (String(v).trim() === '' ? null : Number(v));
+  return isCan
+    ? { rx: Number(pins.canRx), tx: Number(pins.canTx), pwr: opt(pins.pwr), en: opt(pins.en), led: opt(pins.led) }
+    : { rx: Number(pins.uartRx), tx: Number(pins.uartTx) };
+};
+// Saves the interface and both sets of pins; throws with a readable reason
+const saveConnection = async (pins, { canMode, speed, nodeId, nodes }) => {
+  const p = new URLSearchParams();
+  p.set('can_mode', canMode ? '1' : '0');
+  if (nodeId != null) p.set('can_node_id', nodeId);
+  p.set('can_speed', speed);
+  p.set('can_rx_pin', pins.canRx); p.set('can_tx_pin', pins.canTx);
+  p.set('uart_rx_pin', pins.uartRx); p.set('uart_tx_pin', pins.uartTx);
+  for (const k of ['pwr', 'en', 'led']) {
+    p.set('can_' + k + '_pin', String(pins[k]).trim()); // blank = unused
+    p.set('can_' + k + '_inv', pins[k + 'Inv'] ? '1' : '0');
+  }
+  if (nodes) p.set('can_nodes', JSON.stringify(nodes));
+  const r = await fetch('/settings?' + p.toString(), { method: 'POST' });
+  if (!r.ok) throw new Error(r.status === 409 ? 'a firmware update is running' : 'HTTP ' + r.status);
+};
+// RX/TX for the interface, plus the optional transceiver pins for CAN.
+// `prefix` names the inputs (#<prefix>-rx-pin, #<prefix>-pwr-pin, ...).
+const PinFields = ({ pins, onChange, isCan, prefix }) => {
+  const set = (k, v) => onChange({ ...pins, [k]: v });
+  const [rxK, txK] = isCan ? ['canRx', 'canTx'] : ['uartRx', 'uartTx'];
+  return html`
+    <div class="pin-fields">
+      <div class="pin-pair">
+        <label>RX pin <input id=${prefix + '-rx-pin'} type="number" min="0" max="48" value=${pins[rxK]} oninput=${e => set(rxK, e.target.value)} /></label>
+        <label>TX pin <input id=${prefix + '-tx-pin'} type="number" min="0" max="48" value=${pins[txK]} oninput=${e => set(txK, e.target.value)} /></label>
+      </div>
+      ${isCan && html`
+        <p class="settings-subhead">Transceiver pins <span class="pin-opt-tag">(optional)</span></p>
+        ${[['pwr', '5V/boost pin'], ['en', 'Enable pin'], ['led', 'Activity LED']].map(([k, label]) => html`
+          <div class="pin-row">
+            <label for=${prefix + '-' + k + '-pin'}>${label}</label>
+            <input id=${prefix + '-' + k + '-pin'} type="number" min="0" max="48" placeholder="—" value=${pins[k]} oninput=${e => set(k, e.target.value)} />
+            <label class="pin-inv"><input id=${prefix + '-' + k + '-inv'} type="checkbox" checked=${pins[k + 'Inv']} onchange=${e => set(k + 'Inv', e.target.checked)} />invert</label>
+          </div>`)}
+        <p class="pin-help">Only for boards that switch the transceiver's power or standby, or have a CAN activity LED
+          (e.g. LilyGO T-CAN485: 5V pin 16, enable pin 23 inverted; CanLite: LED pin 5). Each pin is driven to its enable
+          level at boot in CAN mode, and the LED lights briefly on every frame sent; <b>invert</b> = active LOW. Leave blank if not needed.</p>`}
+    </div>`;
+};
+
 // ==================== Users & access (Settings) ====================
 // Sign-in off: explain it and offer the first (admin) account, which turns
 // it on. Sign-in on: your account (password, sign out) for everyone, the
@@ -3850,8 +3956,10 @@ const Settings = () => {
     } catch (e) { setSerialMsg(e.message); }
     finally { setSerialSaving(false); }
   };
-  const [uartRxPin, setUartRxPin] = useState(1); // configurable UART pins (default GPIO1/3)
-  const [uartTxPin, setUartTxPin] = useState(3);
+  // Interface pins, UART and CAN (the shared connection-pin model)
+  const [pins, setPinsState] = useState(() => pinsFromInfo());
+  const [pinErr, setPinErr] = useState('');
+  const setPins = (v) => { setPinsState(v); setPinErr(''); };
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [theme, setThemeState] = useState(getTheme);
@@ -3985,20 +4093,13 @@ const Settings = () => {
   const [canMode, setCanMode] = useState(false);
   const [canNodeId, setCanNodeId] = useState(1);
   const [canSpeed, setCanSpeed] = useState(2);
-  const [canRxPin, setCanRxPin] = useState(4);
-  const [canTxPin, setCanTxPin] = useState(5);
-  // Optional transceiver enable pins (strings so blank = unused); board arch
-  // gates which board presets are offered
-  const [canPwrPin, setCanPwrPin] = useState('');
-  const [canPwrInv, setCanPwrInv] = useState(false);
-  const [canEnPin, setCanEnPin] = useState('');
-  const [canEnInv, setCanEnInv] = useState(false);
-  const [canLedPin, setCanLedPin] = useState('');
-  const [canLedInv, setCanLedInv] = useState(false);
+  // Board arch gates which board presets are offered; with PSRAM it also
+  // decides which pins the pin check refuses
   const [boardArch, setBoardArch] = useState(''); // '' = unknown → offer no presets (don't guess the wrong chip's pins)
+  const [boardPsram, setBoardPsram] = useState(false);
   // Interface settings as persisted on the device — drives the unsaved-change
   // hint and gates scanning (a scan runs on the SAVED config, not the form)
-  const [savedCan, setSavedCan] = useState({ mode: false, speed: 2, rx: 4, tx: 5, pwr: '', pwrInv: false, en: '', enInv: false, led: '', ledInv: false, uartRx: 1, uartTx: 3 });
+  const [savedCan, setSavedCan] = useState(() => ({ mode: false, speed: 2, pins: pinsFromInfo() }));
   const [scanState, setScanState] = useState(''); // '' | 'scanning' | result message
 
   useEffect(() => {
@@ -4007,8 +4108,6 @@ const Settings = () => {
         const r = await fetch('/settings');
         if (r.ok) {
           const data = await r.json();
-          if (data.uart_rx_pin != null) setUartRxPin(data.uart_rx_pin);
-          if (data.uart_tx_pin != null) setUartTxPin(data.uart_tx_pin);
           setApFb(data.ap_fallback === true);
           if (data.serial_console_available !== undefined)
             setSerialInfo({ available: data.serial_console_available === true, enabled: data.serial_console === true });
@@ -4020,21 +4119,13 @@ const Settings = () => {
           setCanMode(data.can_mode === true);
           if (data.can_node_id) setCanNodeId(data.can_node_id);
           if (data.can_speed !== undefined) setCanSpeed(data.can_speed);
-          if (data.can_rx_pin) setCanRxPin(data.can_rx_pin);
-          if (data.can_tx_pin) setCanTxPin(data.can_tx_pin);
-          const pwr = (data.can_pwr_pin != null && data.can_pwr_pin >= 0) ? String(data.can_pwr_pin) : '';
-          const en = (data.can_en_pin != null && data.can_en_pin >= 0) ? String(data.can_en_pin) : '';
-          setCanPwrPin(pwr); setCanPwrInv(data.can_pwr_inv === true);
-          const led = (data.can_led_pin != null && data.can_led_pin >= 0) ? String(data.can_led_pin) : '';
-          setCanEnPin(en); setCanEnInv(data.can_en_inv === true);
-          setCanLedPin(led); setCanLedInv(data.can_led_inv === true);
+          setPinsState(pinsFromInfo(data));
           if (data.arch) setBoardArch(data.arch);
+          setBoardPsram(data.psram === true);
           setSavedCan({
             mode: data.can_mode === true,
             speed: data.can_speed !== undefined ? data.can_speed : 2,
-            rx: data.can_rx_pin || 4, tx: data.can_tx_pin || 5,
-            pwr, pwrInv: data.can_pwr_inv === true, en, enInv: data.can_en_inv === true, led, ledInv: data.can_led_inv === true,
-            uartRx: data.uart_rx_pin != null ? data.uart_rx_pin : 1, uartTx: data.uart_tx_pin != null ? data.uart_tx_pin : 3,
+            pins: pinsFromInfo(data),
           });
         }
       } catch (e) { /* use default */ }
@@ -4079,26 +4170,20 @@ const Settings = () => {
   // Unsaved interface changes: mode always counts; speed/pins only matter in
   // CAN mode. Scanning is only meaningful once the device runs the saved
   // CAN config, so the Scan button stays disabled until then.
-  const canDirty = canMode !== savedCan.mode ||
-    (canMode && (canSpeed !== savedCan.speed || canRxPin !== savedCan.rx || canTxPin !== savedCan.tx ||
-      canPwrPin !== savedCan.pwr || canPwrInv !== savedCan.pwrInv || canEnPin !== savedCan.en || canEnInv !== savedCan.enInv ||
-      canLedPin !== savedCan.led || canLedInv !== savedCan.ledInv)) ||
-    uartRxPin !== savedCan.uartRx || uartTxPin !== savedCan.uartTx;
+  const canDirty = canMode !== savedCan.mode || (canMode && canSpeed !== savedCan.speed) ||
+    pinsDiffer(pins, savedCan.pins, canMode);
   const scanReady = savedCan.mode && !canDirty;
   // Board presets fill the CAN pins in one go; only offer those built for this
   // chip (ESP32 vs ESP32-S3 have different valid GPIOs)
   const applyBoardPreset = (id) => {
     const bp = CAN_BOARD_PRESETS.find(b => b.id === id);
     if (!bp) return;
-    setCanRxPin(bp.rx); setCanTxPin(bp.tx);
-    setCanPwrPin(bp.pwr != null ? String(bp.pwr) : ''); setCanPwrInv(!!bp.pwrInv);
-    setCanEnPin(bp.en != null ? String(bp.en) : ''); setCanEnInv(!!bp.enInv);
-    setCanLedPin(bp.led != null ? String(bp.led) : ''); setCanLedInv(!!bp.ledInv);
+    setPins(pinsWithPreset(pins, bp, true));
     if (bp.speed != null) setCanSpeed(bp.speed);
   };
   const applyUartPreset = (id) => {
     const bp = UART_BOARD_PRESETS.find(b => b.id === id);
-    if (bp) { setUartRxPin(bp.rx); setUartTxPin(bp.tx); }
+    if (bp) setPins(pinsWithPreset(pins, bp, false));
   };
 
   if (loading) return html`<div class="tabdiv main-content" style="display:flex"><p>Loading...</p></div>`;
@@ -4128,33 +4213,20 @@ const Settings = () => {
               <button class=${canMode ? 'sel' : ''} onclick=${() => setCanMode(true)}>CAN Bus</button>
             </div>
             <button id="iface-save" onclick=${async () => {
+              const bad = pinsError(pins, canMode, { arch: boardArch, psram: boardPsram });
+              if (bad) { setPinErr(bad); return; }
               setSaving(true);
               try {
                 const bootNode = defaultNodeId();
-                const params = new URLSearchParams();
-                params.set('can_mode', canMode ? '1' : '0');
-                params.set('can_node_id', bootNode);
-                params.set('can_speed', canSpeed);
-                params.set('can_rx_pin', canRxPin);
-                params.set('can_tx_pin', canTxPin);
-                params.set('uart_rx_pin', uartRxPin);
-                params.set('uart_tx_pin', uartTxPin);
-                params.set('can_pwr_pin', canPwrPin); // blank = unused
-                params.set('can_pwr_inv', canPwrInv ? '1' : '0');
-                params.set('can_en_pin', canEnPin);
-                params.set('can_en_inv', canEnInv ? '1' : '0');
-                params.set('can_led_pin', canLedPin); // blank = unused
-                params.set('can_led_inv', canLedInv ? '1' : '0');
-                params.set('can_nodes', JSON.stringify(state.canNodes));
-                const r = await fetch('/settings?' + params.toString(), { method: 'POST' });
-                if (!r.ok) throw new Error(r.status === 409 ? 'a firmware update is running' : 'HTTP ' + r.status);
+                await saveConnection(pins, { canMode, speed: canSpeed, nodeId: bootNode, nodes: state.canNodes });
                 dispatch({ type: 'SET_CAN_CONFIG', payload: { canMode, canNodeId: bootNode } });
                 if (canMode) dispatch({ type: 'SET_CAN_NODE', payload: bootNode });
-                setSavedCan({ mode: canMode, speed: canSpeed, rx: canRxPin, tx: canTxPin, pwr: canPwrPin, pwrInv: canPwrInv, en: canEnPin, enInv: canEnInv, led: canLedPin, ledInv: canLedInv, uartRx: uartRxPin, uartTx: uartTxPin });
+                setSavedCan({ mode: canMode, speed: canSpeed, pins });
                 setTimeout(() => setSaving(false), 2000);
               } catch (e) { setSaving(false); showToast("Couldn't save the interface settings: " + e.message, 'error'); }
             }} style="font-size:.75rem;padding:4px 14px;margin-left:auto;${canDirty ? 'border-color:var(--amber);color:var(--amber)' : ''}" disabled=${saving}><${Icon} n="save" />${saving ? 'Saving...' : 'Save'}</button>
           </div>
+          ${pinErr && html`<p class="auth-err" id="iface-pin-err" role="alert">${pinErr}</p>`}
           ${canDirty && html`
             <p style="color:var(--amber);font-size:.78rem;margin:0 0 .5rem">
               Unsaved changes — press <b>Save</b> to apply${canMode ? '. Scanning stays disabled until then' : ''}.
@@ -4175,11 +4247,8 @@ const Settings = () => {
                   </select>
                 </label>` : '';
             })()}
-            <div style="display:flex;gap:10px;align-items:center;margin-bottom:.25rem">
-              <label style="font-size:.75rem">RX Pin <input id="uart-rx-pin" type="number" value=${uartRxPin} oninput=${e => setUartRxPin(parseInt(e.target.value) || 0)} style="width:4em;padding:2px 4px" /></label>
-              <label style="font-size:.75rem">TX Pin <input id="uart-tx-pin" type="number" value=${uartTxPin} oninput=${e => setUartTxPin(parseInt(e.target.value) || 0)} style="width:4em;padding:2px 4px" /></label>
-              ${saving && html`<span style="color:var(--accent);font-size:.75rem">Reinitializing UART…</span>`}
-            </div>
+            <${PinFields} pins=${pins} onChange=${setPins} isCan=${false} prefix="uart" />
+            ${saving && html`<p style="color:var(--accent);font-size:.75rem;margin:0 0 .25rem">Reinitializing UART…</p>`}
             <p style="color:var(--text2);font-size:.8rem;margin:0">
               Serial pins to the inverter/VCU. Wemos + OpenInverter/ZombieVerter use TX=3, RX=1. Press <b>Save</b> to apply.
             </p>
@@ -4206,30 +4275,8 @@ const Settings = () => {
                   <option value="2">500k</option>
                 </select>
               </label>
-              <label style="font-size:.75rem">RX Pin <input type="number" value=${canRxPin} oninput=${e => setCanRxPin(parseInt(e.target.value)||4)} style="width:4em;padding:2px 4px" /></label>
-              <label style="font-size:.75rem">TX Pin <input type="number" value=${canTxPin} oninput=${e => setCanTxPin(parseInt(e.target.value)||5)} style="width:4em;padding:2px 4px" /></label>
             </div>
-            ${/* Optional transceiver enable pins for boards like the T-CAN485.
-                Blank = unused. Invert = drive LOW to enable (default HIGH). */ ''}
-            <p class="settings-subhead">Transceiver enable pins <span style="font-weight:400;color:var(--text3)">(optional)</span></p>
-            <div style="display:flex;gap:10px;align-items:center;margin-bottom:.25rem">
-              <label style="font-size:.75rem;width:6.5em">5V/boost pin</label>
-              <input id="can-pwr-pin" type="number" value=${canPwrPin} placeholder="—" oninput=${e => setCanPwrPin(e.target.value)} style="width:4em;padding:2px 4px" />
-              <label style="font-size:.72rem;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" checked=${canPwrInv} onchange=${e => setCanPwrInv(e.target.checked)} style="width:auto" />invert</label>
-            </div>
-            <div style="display:flex;gap:10px;align-items:center;margin-bottom:.25rem">
-              <label style="font-size:.75rem;width:6.5em">Enable pin</label>
-              <input id="can-en-pin" type="number" value=${canEnPin} placeholder="—" oninput=${e => setCanEnPin(e.target.value)} style="width:4em;padding:2px 4px" />
-              <label style="font-size:.72rem;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" checked=${canEnInv} onchange=${e => setCanEnInv(e.target.checked)} style="width:auto" />invert</label>
-            </div>
-            <div style="display:flex;gap:10px;align-items:center;margin-bottom:.25rem">
-              <label style="font-size:.75rem;width:6.5em">Activity LED</label>
-              <input id="can-led-pin" type="number" value=${canLedPin} placeholder="—" oninput=${e => setCanLedPin(e.target.value)} style="width:4em;padding:2px 4px" />
-              <label style="font-size:.72rem;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" checked=${canLedInv} onchange=${e => setCanLedInv(e.target.checked)} style="width:auto" />invert</label>
-            </div>
-            <p style="color:var(--text2);font-size:.78rem;margin:0 0 .75rem">
-              The activity LED (optional, e.g. CanLite: pin 5) lights briefly whenever a CAN frame is sent; <b>invert</b> = lit when LOW. For boards that gate transceiver power or standby (e.g. LilyGO T-CAN485: 5V pin 16, enable pin 23 inverted). Each pin is driven to its enable level at boot in CAN mode; <b>invert</b> = drive LOW to enable. Leave blank if not needed.
-            </p>
+            <${PinFields} pins=${pins} onChange=${setPins} isCan=${true} prefix="can" />
 
             <p class="settings-subhead">CAN Devices</p>
             <p style="color:var(--text2);font-size:.78rem;margin:0 0 .5rem">
@@ -7423,8 +7470,6 @@ const presetPins = (b, can) => [
   ...(can && b.en != null ? ['standby ' + b.en] : []),
   ...(can && b.led != null ? ['LED ' + b.led] : []),
 ].join(' · ');
-// The device's optional pin fields: a pin number, or null when unused
-const optPin = (v) => (typeof v === 'number' && v >= 0 ? v : null);
 // Scan results merged into the saved node list: a node found again (same
 // serial, else same id) keeps its name, and the saved default stays the
 // default when it was found; otherwise the first node found is
@@ -7452,8 +7497,9 @@ const SetupGuide = ({ info, onDone, onSaved }) => {
   const [step, setStep] = useState(1);
   const [conn, setConn] = useState(info.can_mode ? 'can' : 'uart');
   const [board, setBoard] = useState('');
-  const [rx, setRx] = useState('');
-  const [tx, setTx] = useState('');
+  // The shared connection-pin model, starting from what's saved; a preset
+  // fills its interface's pins, Custom pins edits them
+  const [pins, setPins] = useState(() => pinsFromInfo(info));
   // 0/1/2 = 125/250/500 kbps; a rerun starts from the saved speed
   const [speed, setSpeed] = useState(() => ([0, 1, 2].includes(info.can_speed) ? info.can_speed : 2));
   const [busy, setBusy] = useState(false);
@@ -7470,50 +7516,23 @@ const SetupGuide = ({ info, onDone, onSaved }) => {
   };
   const pickBoard = (id) => {
     setBoard(id); setErr('');
-    if (id === 'custom') {
-      setRx(String(isCan ? (info.can_rx_pin ?? 4) : (info.uart_rx_pin ?? 1)));
-      setTx(String(isCan ? (info.can_tx_pin ?? 5) : (info.uart_tx_pin ?? 3)));
-    }
-  };
-  // Custom pins change RX and TX only: the transceiver power, standby and
-  // LED pins already saved are kept (a preset sets all of them)
-  const pins = () => preset || {
-    rx: parseInt(rx, 10), tx: parseInt(tx, 10),
-    ...(isCan ? {
-      pwr: optPin(info.can_pwr_pin), pwrInv: info.can_pwr_inv === true,
-      en: optPin(info.can_en_pin), enInv: info.can_en_inv === true,
-      led: optPin(info.can_led_pin), ledInv: info.can_led_inv === true,
-    } : {}),
+    const b = presets.find(x => x.id === id);
+    // Custom starts from the saved pins (or the preset just picked)
+    if (b) setPins(pinsWithPreset(pins, b, isCan));
   };
   const post = async (nodes) => {
-    const b = pins();
-    const p = new URLSearchParams();
-    p.set('can_mode', isCan ? '1' : '0');
-    if (isCan) {
-      p.set('can_speed', speed);
-      p.set('can_rx_pin', b.rx); p.set('can_tx_pin', b.tx);
-      p.set('can_pwr_pin', b.pwr != null ? b.pwr : ''); p.set('can_pwr_inv', b.pwrInv ? '1' : '0');
-      p.set('can_en_pin', b.en != null ? b.en : ''); p.set('can_en_inv', b.enInv ? '1' : '0');
-      p.set('can_led_pin', b.led != null ? b.led : ''); p.set('can_led_inv', b.ledInv ? '1' : '0');
-      if (nodes) { p.set('can_nodes', JSON.stringify(nodes)); p.set('can_node_id', nodes.find(n => n.default).nodeId); }
-    } else {
-      p.set('uart_rx_pin', b.rx); p.set('uart_tx_pin', b.tx);
-    }
-    const r = await fetch('/settings?' + p.toString(), { method: 'POST' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
+    await saveConnection(pins, {
+      canMode: isCan, speed,
+      nodeId: nodes ? nodes.find(n => n.default).nodeId : null, nodes,
+    });
     if (onSaved) onSaved();
   };
   const next = () => {
     if (step === 2) {
       if (!board) { setErr('Pick your board, or Custom pins.'); return; }
       if (board === 'custom') {
-        const r = parseInt(rx, 10), t = parseInt(tx, 10);
-        if (!(r >= 0 && r <= 48) || !(t >= 0 && t <= 48)) { setErr('Enter RX and TX GPIO numbers from 0 to 48.'); return; }
-        if (r === t) { setErr('RX and TX must be different pins.'); return; }
-        // The chip's flash pins: the firmware refuses them (using one would crash the board)
-        const flash = arch === 'esp32s3' ? [26, 32] : arch === 'esp32' ? [6, 11] : null;
-        const onFlash = (n) => flash && n >= flash[0] && n <= flash[1];
-        if (onFlash(r) || onFlash(t)) { setErr('GPIO ' + flash[0] + '–' + flash[1] + ' are wired to the flash chip on this board. Pick other pins.'); return; }
+        const bad = pinsError(pins, isCan, { arch, psram: info.psram === true });
+        if (bad) { setErr(bad); return; }
       }
     }
     setErr(''); setStep(step + 1);
@@ -7588,14 +7607,10 @@ const SetupGuide = ({ info, onDone, onSaved }) => {
     ${step === 2 && html`
       <p class="setup-lead">${presets.length ? 'Pick your board. Only boards built on this chip are listed.' : 'Enter the pins your board uses.'}</p>
       ${presets.map(b => html`<${SetupOption} id=${'setup-b-' + b.id} sel=${board === b.id} title=${b.name} sub=${presetPins(b, isCan)} onClick=${() => pickBoard(b.id)} />`)}
-      <${SetupOption} id="setup-b-custom" sel=${board === 'custom'} title="Custom pins" sub=${isCan ? 'Enter the CAN RX and TX pins' : 'Enter the UART RX and TX pins'} onClick=${() => pickBoard('custom')} />
-      ${board === 'custom' && html`
-        <div class="setup-pins">
-          <label>RX pin <input id="setup-rx" type="number" min="0" max="48" value=${rx} oninput=${e => { setRx(e.target.value); setErr(''); }} /></label>
-          <label>TX pin <input id="setup-tx" type="number" min="0" max="48" value=${tx} oninput=${e => { setTx(e.target.value); setErr(''); }} /></label>
-        </div>`}`}
+      <${SetupOption} id="setup-b-custom" sel=${board === 'custom'} title="Custom pins" sub=${isCan ? 'Enter the CAN RX and TX pins, and any transceiver pins' : 'Enter the UART RX and TX pins'} onClick=${() => pickBoard('custom')} />
+      ${board === 'custom' && html`<${PinFields} pins=${pins} onChange=${p => { setPins(p); setErr(''); }} isCan=${isCan} prefix="setup" />`}`}
     ${step === 3 && html`
-      <p class="setup-lead">${preset ? preset.name : 'Custom pins'}: ${presetPins(pins(), isCan)}</p>
+      <p class="setup-lead">${preset ? preset.name : 'Custom pins'}: ${presetPins(pinsAsBoard(pins, isCan), isCan)}</p>
       ${isCan ? html`
         <p class="settings-subhead">Bus speed</p>
         <div class="seg" id="setup-speed">

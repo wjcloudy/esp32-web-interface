@@ -2891,6 +2891,9 @@ static void sendSettingsJson()
     json += ",\"can_led_inv\":";
     json += canLedInv ? "true" : "false";
     json += ",\"arch\":\"" BOARD_ARCH "\"";
+#ifdef BOARD_HAS_PSRAM
+    json += ",\"psram\":true"; // the pin check (usableGpio) refuses its pins too
+#endif
     json += ",\"sse_port\":";
     json += SSE_PORT;
     // Return can_nodes from settings file if present

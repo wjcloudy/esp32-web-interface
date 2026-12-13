@@ -62,24 +62,87 @@ test.describe('First-run connection setup', () => {
     expect(nodes).toEqual([expect.objectContaining({ nodeId: 1, default: true })]);
   });
 
-  test('custom pins are checked before moving on', async ({ page, mock }) => {
+  test('custom pins are checked before moving on, as the firmware would', async ({ page, mock }) => {
     await mock.fresh();
     await openApp(page, mock);
     await page.locator('#setup-next').click();
     await page.locator('#setup-b-custom').click();
-    await page.locator('#setup-rx').fill('3');
-    await page.locator('#setup-tx').fill('3');
+    const err = card(page).locator('.auth-err');
+    const tryPins = async (rx, tx) => {
+      await page.locator('#setup-rx-pin').fill(rx);
+      await page.locator('#setup-tx-pin').fill(tx);
+      await page.locator('#setup-next').click();
+    };
+    await tryPins('3', '3');
+    await expect(err).toHaveText("RX pin and TX pin can't both use GPIO 3.");
+    await tryPins('3', '60');
+    await expect(err).toHaveText('TX pin (GPIO 60) is not a GPIO number. Pick another pin.');
+    await tryPins('3', '7'); // classic ESP32 flash pin: would crash the board
+    await expect(err).toHaveText('TX pin (GPIO 7) is wired to the flash chip. Pick another pin.');
+    await tryPins('3', '35'); // input-only: the firmware would swap in its default TX
+    await expect(err).toHaveText('TX pin (GPIO 35) can only be an input on this chip. Pick another pin.');
+    await tryPins('35', '1'); // fine as an input
+    await expect(card(page)).toContainText('Custom pins: RX 35 · TX 1');
+  });
+
+  test('CAN custom pins include the transceiver pins and their invert flags', async ({ page, mock }) => {
+    await mock.fresh();
+    await openApp(page, mock);
+    await page.locator('#setup-can').click();
     await page.locator('#setup-next').click();
-    await expect(card(page).locator('.auth-err')).toHaveText('RX and TX must be different pins.');
-    await page.locator('#setup-tx').fill('60');
+    await expect(page.locator('#setup-pwr-pin')).toHaveCount(0); // presets set these themselves
+    await page.locator('#setup-b-custom').click();
+    await expect(page.locator('#setup-rx-pin')).toHaveValue('4');
+    await expect(page.locator('#setup-pwr-pin')).toHaveValue(''); // fresh board: unused
+    await page.locator('#setup-rx-pin').fill('26');
+    await page.locator('#setup-tx-pin').fill('27');
+    await page.locator('#setup-pwr-pin').fill('16');
+    await page.locator('#setup-en-pin').fill('36'); // input-only: can't drive the standby line
     await page.locator('#setup-next').click();
-    await expect(card(page).locator('.auth-err')).toHaveText('Enter RX and TX GPIO numbers from 0 to 48.');
-    await page.locator('#setup-tx').fill('7'); // classic ESP32 flash pin: would crash the board
+    await expect(card(page).locator('.auth-err')).toHaveText('Enable pin (GPIO 36) can only be an input on this chip. Pick another pin.');
+    await page.locator('#setup-en-pin').fill('23');
+    await page.locator('#setup-en-inv').check();
+    await page.locator('#setup-led-pin').fill('27');
     await page.locator('#setup-next').click();
-    await expect(card(page).locator('.auth-err')).toHaveText('GPIO 6–11 are wired to the flash chip on this board. Pick other pins.');
-    await page.locator('#setup-tx').fill('1');
+    await expect(card(page).locator('.auth-err')).toHaveText("TX pin and Activity LED can't both use GPIO 27.");
+    await page.locator('#setup-led-pin').fill('2');
+    await page.locator('#setup-led-inv').check();
     await page.locator('#setup-next').click();
-    await expect(card(page)).toContainText('Custom pins: RX 3 · TX 1');
+    await expect(card(page)).toContainText('Custom pins: RX 26 · TX 27 · power 16 · standby 23 · LED 2');
+    await page.locator('#setup-run').click();
+    await expect(card(page).locator('.setup-result.ok')).toBeVisible();
+    expect(await settingsOf(mock)).toMatchObject({
+      can_mode: true, can_rx_pin: 26, can_tx_pin: 27,
+      can_pwr_pin: 16, can_pwr_inv: false, can_en_pin: 23, can_en_inv: true, can_led_pin: 2, can_led_inv: true,
+    });
+  });
+
+  test('picking a preset, then Custom pins, starts from the preset', async ({ page, mock }) => {
+    await mock.fresh();
+    await openApp(page, mock);
+    await page.locator('#setup-can').click();
+    await page.locator('#setup-next').click();
+    await page.locator('#setup-b-t-can485').click();
+    await page.locator('#setup-b-custom').click();
+    await expect(page.locator('#setup-rx-pin')).toHaveValue('26');
+    await expect(page.locator('#setup-pwr-pin')).toHaveValue('16');
+    await expect(page.locator('#setup-en-pin')).toHaveValue('23');
+    await expect(page.locator('#setup-en-inv')).toBeChecked();
+  });
+
+  test('an ESP32-S3 board gets its own pin rules', async ({ page, mock }) => {
+    await mock.fresh();
+    await fetch(mock.url + '/__test/set-arch?a=esp32s3'); // after fresh(), which resets the settings
+    await openApp(page, mock);
+    await page.locator('#setup-next').click();
+    await page.locator('#setup-b-custom').click();
+    await page.locator('#setup-rx-pin').fill('23'); // no GPIO 22-25 on the S3
+    await page.locator('#setup-tx-pin').fill('43');
+    await page.locator('#setup-next').click();
+    await expect(card(page).locator('.auth-err')).toHaveText("RX pin (GPIO 23) doesn't exist on this chip. Pick another pin.");
+    await page.locator('#setup-rx-pin').fill('44');
+    await page.locator('#setup-next').click();
+    await expect(card(page)).toContainText('Custom pins: RX 44 · TX 43');
   });
 
   test('run from Settings: the form shows the new settings and Done opens the Dashboard', async ({ page, mock }) => {
@@ -111,8 +174,11 @@ test.describe('First-run connection setup', () => {
     await expect(page.locator('#setup-can')).toHaveAttribute('aria-pressed', 'true'); // starts from the saved interface
     await page.locator('#setup-next').click();
     await page.locator('#setup-b-custom').click();
-    await page.locator('#setup-rx').fill('26');
-    await page.locator('#setup-tx').fill('25');
+    // The saved transceiver pins are in the fields, ready to keep
+    await expect(page.locator('#setup-pwr-pin')).toHaveValue('16');
+    await expect(page.locator('#setup-led-pin')).toHaveValue('2');
+    await page.locator('#setup-rx-pin').fill('26');
+    await page.locator('#setup-tx-pin').fill('25');
     await page.locator('#setup-next').click();
     await expect(page.locator('#setup-speed button.sel')).toHaveText('250 kbps');
     await page.locator('#setup-run').click();

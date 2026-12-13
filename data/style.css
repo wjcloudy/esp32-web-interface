@@ -1356,8 +1356,6 @@ optgroup { background: var(--surface2); color: var(--text3); font-style: normal;
 .setup-ic .btn-ic svg { width: 18px; height: 18px; }
 .setup-t { display: block; font-size: .88rem; font-weight: 600; color: var(--text); }
 .setup-s { display: block; font-size: .78rem; color: var(--text2); margin-top: 2px; font-weight: 400; }
-.setup-pins { display: flex; gap: 12px; margin: .25rem 0 0; }
-.setup-pins label { font-size: .78rem; color: var(--text2); display: flex; flex-direction: column; gap: 4px; flex: 1; }
 .setup-result { display: flex; gap: 12px; align-items: flex-start; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--border2); }
 .setup-result.ok { border-color: var(--green); }
 .setup-result.ok .btn-ic { color: var(--green); }
@@ -1368,3 +1366,15 @@ optgroup { background: var(--surface2); color: var(--text3); font-style: normal;
 .setup-btns { display: flex; gap: 8px; }
 .setup-later { border: none; background: none; color: var(--text2); font-size: .8rem; padding: 4px 0; width: auto; }
 .link-btn { border: none; background: none; padding: 0; margin-left: 6px; width: auto; color: var(--accent); font-size: inherit; text-decoration: underline; cursor: pointer; }
+
+/* Connection pins (Settings → Data Interface and the guided setup) */
+.pin-fields { margin: 0 0 .5rem; }
+.pin-pair { display: flex; gap: 10px; margin: 0 0 .35rem; }
+.pin-pair label { font-size: .75rem; color: var(--text2); display: flex; align-items: center; gap: 6px; }
+.pin-fields input[type="number"] { width: 4.5em; padding: 2px 4px; }
+.pin-row { display: flex; gap: 10px; align-items: center; margin: 0 0 .25rem; }
+.pin-row > label:first-child { font-size: .75rem; color: var(--text2); width: 7em; }
+.pin-inv { font-size: .72rem; display: inline-flex; align-items: center; gap: 4px; color: var(--text2); }
+.pin-inv input { width: auto; }
+.pin-opt-tag { font-weight: 400; color: var(--text3); }
+.pin-help { color: var(--text2); font-size: .76rem; margin: .25rem 0 0; line-height: 1.4; }

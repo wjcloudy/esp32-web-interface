@@ -133,6 +133,23 @@ test.describe('Settings tab', () => {
     await expect.poll(async () => (await mock.state()).settings.can_en_pin).toBe(-1);
   });
 
+  test('the interface Save refuses pins the firmware would replace, and saves nothing', async ({ page, mock }) => {
+    await openApp(page, mock);
+    await gotoTab(page, 'Settings');
+    await page.locator('.seg button', { hasText: 'CAN Bus' }).click();
+    // The same pin editor as the guided setup
+    await expect(page.locator('#can-rx-pin')).toHaveValue('4');
+    await page.locator('#can-led-pin').fill('8'); // flash pin on a classic ESP32
+    await page.locator('#iface-save').click();
+    await expect(page.locator('#iface-pin-err')).toHaveText('Activity LED (GPIO 8) is wired to the flash chip. Pick another pin.');
+    expect((await mock.state()).settings.can_mode).toBe(false); // nothing was sent
+    await page.locator('#can-led-pin').fill('2');
+    await expect(page.locator('#iface-pin-err')).toHaveCount(0); // editing clears it
+    await page.locator('#iface-save').click();
+    await expect.poll(async () => (await mock.state()).settings.can_led_pin).toBe(2);
+    expect((await mock.state()).settings.can_mode).toBe(true);
+  });
+
   test('board presets are filtered to the device architecture', async ({ page, mock }) => {
     // ESP32-S3 board: only its preset is offered
     await fetch(mock.url + '/__test/set-arch?a=esp32s3');
