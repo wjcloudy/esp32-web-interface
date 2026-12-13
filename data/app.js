@@ -4850,15 +4850,19 @@ const DASH_ACTIONS = [
   { id: 'resetinv', label: 'Reboot Inverter', icon: 'rotate', need: 'operator' },
   { id: 'reboot', label: 'Reboot ESP32', icon: 'power', need: 'admin' },
 ];
-// The Dashboard as it was before widgets, rebuilt from tiles
+// The default Dashboard, built from tiles. Cells are square and a row is a
+// tenth of the page width (~160px at 1920), so the layout stays 5 rows deep
+// to fit a typical laptop/1080p screen without scrolling: status + messages,
+// the action buttons, then the command terminal beside the CAN sender.
+// Every tile scales its content to the cell, so none needs more than this.
 function defaultDashboardPage() {
   return {
     id: DASH_PAGE_ID, name: 'Dashboard', layout: 'stack', items: [
-      { type: 'status', x: 0, y: 0, w: 6, h: 3 },
-      { type: 'messages', x: 6, y: 0, w: 4, h: 3 },
-      { type: 'terminal', x: 0, y: 3, w: 10, h: 3 },
-      { type: 'actions', x: 0, y: 6, w: 10, h: 1 },
-      { type: 'cansend', x: 0, y: 7, w: 10, h: 2 },
+      { type: 'status', x: 0, y: 0, w: 6, h: 2 },
+      { type: 'messages', x: 6, y: 0, w: 4, h: 2 },
+      { type: 'terminal', x: 0, y: 3, w: 6, h: 2 },
+      { type: 'actions', x: 0, y: 2, w: 10, h: 1 },
+      { type: 'cansend', x: 6, y: 3, w: 4, h: 2 },
     ],
   };
 }
@@ -6248,18 +6252,26 @@ const Gauges = ({ dash = false }) => {
       const cs = getComputedStyle(p);
       return p.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
     };
+    // The Dashboard (a 'stack' page of panel tiles, no background picture)
+    // fits its rows to the window height too, but keeps the full width: its
+    // cells just get wider than they are tall on a wide window, rather than
+    // the grid narrowing to a centred column. Panels don't need to be square.
+    const wideRows = () => stackRef.current && !bgRowsRef.current;
     const squareCell = () => {
       const availW = availWidth();
       if (!(availW > 0)) return 1;
       let cell = availW / GRID_COLS;
       const rows = itemsRef.current.reduce((m, g) => Math.max(m, (g.y || 0) + (g.h || 1)), bgRowsRef.current);
-      // A 'stack' page (the Dashboard) reads like a page and scrolls; only
-      // gauge pages shrink to fit the screen height, and not on phones,
-      // where the top and bottom bars leave too little height for it
-      if (rows > 0 && !stackRef.current && window.innerWidth >= 600) {
+      // Pages shrink their rows to fit the screen height, but not on phones,
+      // where the top and bottom bars leave too little height for it (the
+      // Dashboard stacks there instead)
+      if (rows > 0 && window.innerWidth >= 600 && (!stackRef.current || wideRows())) {
         const availH = window.innerHeight - el.getBoundingClientRect().top - 8;
         const capCell = (availH - MARGIN * (rows + 1)) / rows;
-        if (capCell > 30 && capCell < cell) cell = capCell; // floor ~30px/cell
+        // floor ~30px/cell on gauge pages; the Dashboard's panels need more
+        // room, so on a short window its rows stop at 90px and it scrolls
+        if (stackRef.current) { if (capCell < cell) cell = Math.max(capCell, Math.min(cell, 90)); }
+        else if (capCell > 30 && capCell < cell) cell = capCell;
       }
       return Math.max(1, Math.round(cell));
     };
@@ -6269,7 +6281,7 @@ const Gauges = ({ dash = false }) => {
       const gridW = cell * GRID_COLS;
       // Narrow + centre the grid when height is the binding constraint, so
       // the columns render at the same square size as the (capped) rows
-      if (gridW < availW - 1) {
+      if (gridW < availW - 1 && !wideRows()) {
         el.style.maxWidth = gridW + 'px';
         el.style.marginLeft = 'auto'; el.style.marginRight = 'auto';
       } else {

@@ -1220,6 +1220,9 @@ button.danger { color: var(--red); background: color-mix(in srgb, var(--red) 7%,
 .grid-stack.stacked { display: grid !important; grid-template-columns: 1fr 1fr; gap: 10px; height: auto !important; max-width: none !important; }
 .grid-stack.stacked > .grid-stack-item { position: relative !important; left: auto !important; top: auto !important;
   width: auto !important; height: auto !important; min-height: calc(var(--h, 2) * 60px); grid-column: span var(--span, 1); }
+/* the status card sizes its content to the tile, so keep it tall enough on a
+   phone for a couple of metric rows even when its desktop tile is 2 rows high */
+.grid-stack.stacked > .grid-stack-item:has(.hero-card) { min-height: max(calc(var(--h, 2) * 60px), 180px); }
 .grid-stack.stacked > .grid-stack-item > .grid-stack-item-content { position: relative !important; inset: auto !important; height: 100%; min-height: inherit; }
 
 /* ===== APP CHROME (doc/REDESIGN.md phase 4) ===== */
