@@ -40,6 +40,7 @@
   for (const [name, content] of Object.entries(D.FILES)) files.set(name, JSON.stringify(content));
   const settings = {
     dev_name: D.deviceName, txrx_swapped: false, uart_rx_pin: 1, uart_tx_pin: 3, ap_fallback: false,
+    configured: true, // a set-up module: the demo never shows the first-run connection setup
     can_mode: query.get('can') === '1', can_node_id: 1, can_speed: 2, can_rx_pin: 4, can_tx_pin: 5,
     can_pwr_pin: -1, can_pwr_inv: false, can_en_pin: -1, can_en_inv: false, arch: 'esp32',
   };

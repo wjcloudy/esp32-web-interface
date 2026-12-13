@@ -30,6 +30,8 @@ test('dashboard runs on the simulated inverter, with the demo banner', async ({ 
   const escaped = await openDemo(page);
   await expect(page.locator('.hero-state')).toHaveText('Running');
   await expect(page.locator('#device-name')).toHaveText('Demo Roadster');
+  // The demo is a set-up module: no first-run connection setup over it
+  await expect(page.locator('#setup-modal-overlay')).toHaveCount(0);
   await expect(page.locator('.hero-metrics .metric-value').first()).toHaveText(/^\d{3}\.\dV$/);
   await page.locator('#commandinput').fill('get udc');
   await page.locator('#commandinput').press('Enter');

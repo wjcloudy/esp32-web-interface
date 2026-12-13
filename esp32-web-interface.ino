@@ -39,6 +39,8 @@
 #include <WiFiClientSecure.h>
 #include <WebServer.h>
 #include <Preferences.h>
+#include <nvs.h>
+#include <esp_wifi.h>
 #include <SPIFFS.h>
 #include <StreamString.h>
 #include <ESPmDNS.h>
@@ -128,6 +130,13 @@ bool txrxSwapped = true; // default: swapped for Wemos/OI/Zombie boards
 int uartRxPin = INVERTER_RX; // configurable UART pins (the swap toggle flips their roles)
 int uartTxPin = INVERTER_TX;
 bool apFallback = false; // true = AP broadcasts only while the station link is down
+// False only on a fresh install (a new or fully erased board) until the first
+// settings save: the web UI then offers its first-run connection setup. A board
+// updated from an older version counts as configured even if it never saved
+// anything, so updates keep everything as it was (see detectFreshInstall).
+bool settingsConfigured = true;
+// The classic OpenInverter default for the starter access point
+static const char* STARTER_AP_PASSWORD = "inverter123";
 bool canMode = false; // true = CAN bus mode, false = UART mode
 bool serialConsoleEnabled = false; // old settings and fresh devices default off
 static bool serialConsoleSetEnabled(bool enabled);
@@ -914,6 +923,65 @@ static void cfgResetAll()
   if (prefs.begin("oicfg", false)) { prefs.clear(); prefs.end(); }
   for (const weblogic::CfgMirrorFile& m : weblogic::CFG_MIRRORED) SPIFFS.remove(m.path);
   mqttPublisher.reset(); // its password lives in NVS of its own
+}
+
+// Fresh install = no settings.json and no trace of any earlier firmware: the
+// Wi-Fi driver keeps its mode and network config in NVS ("nvs.net80211") from
+// the first time any firmware starts Wi-Fi, and an update leaves NVS alone. So
+// a board updated from an older version, even one that never saved a setting,
+// isn't fresh. Runs before Wi-Fi starts. A fresh board stays fresh across
+// reboots (marker in "oisetup") until its first settings save.
+static bool freshInstall = false;
+static void detectFreshInstall()
+{
+  Preferences p;
+  bool marked = false;
+  if (p.begin("oisetup", true)) { marked = p.getBool("fresh", false); p.end(); }
+  if (SPIFFS.exists("/settings.json")) { freshInstall = false; }
+  else if (marked) { freshInstall = true; }
+  else {
+    // Any entry the Wi-Fi driver has stored (mode, networks) means some
+    // firmware ran on this board before
+    nvs_iterator_t it = nvs_entry_find("nvs", "nvs.net80211", NVS_TYPE_ANY);
+    bool wifiHistory = (it != nullptr);
+    nvs_release_iterator(it);
+    freshInstall = !wifiHistory;
+    if (freshInstall && p.begin("oisetup", false)) { p.putBool("fresh", true); p.end(); }
+  }
+  settingsConfigured = !freshInstall;
+}
+
+// A new board's access point is the factory open "ESP_XXXXXX" network. On a
+// fresh install give it the default password, so a module isn't open to anyone
+// in range. Done once: it's kept in the Wi-Fi driver's NVS from then on (station
+// mode and reboots keep it), and if the user later edits the access point,
+// even back to open, that edit stands. Updates never get here (not fresh), and
+// an access point already given a name or a password is never touched.
+static void applyStarterApPassword()
+{
+  if (!freshInstall) return;
+  Preferences p;
+  if (p.begin("oisetup", true)) { bool done = p.getBool("appw", false); p.end(); if (done) return; }
+  wifi_config_t cfg = {};
+  if (esp_wifi_get_config(WIFI_IF_AP, &cfg) != ESP_OK) return;
+  if (cfg.ap.authmode != WIFI_AUTH_OPEN) return;
+  size_t len = cfg.ap.ssid_len ? cfg.ap.ssid_len : strnlen((const char*)cfg.ap.ssid, sizeof(cfg.ap.ssid));
+  String ssid = String((const char*)cfg.ap.ssid).substring(0, len);
+  if (!ssid.startsWith("ESP_")) return;
+  if (WiFi.softAP(ssid.c_str(), STARTER_AP_PASSWORD)) {
+    if (p.begin("oisetup", false)) { p.putBool("appw", true); p.end(); }
+    DBG_OUTPUT_PORT.printf("Wi-Fi: starter access point %s now uses the default password\n", ssid.c_str());
+  }
+}
+
+// Whether the access point still uses the default password (shown by the
+// first-run setup, so the user knows to change it)
+static bool apUsesDefaultPassword()
+{
+  wifi_config_t cfg = {};
+  if (esp_wifi_get_config(WIFI_IF_AP, &cfg) != ESP_OK) return false;
+  return cfg.ap.authmode != WIFI_AUTH_OPEN &&
+         strncmp((const char*)cfg.ap.password, STARTER_AP_PASSWORD, sizeof(cfg.ap.password)) == 0;
 }
 
 void handleFileUpload(){
@@ -2391,6 +2459,11 @@ static void saveSettings(const String& canNodesJson)
 {
   File f = SPIFFS.open("/settings.json", "w");
   if (f) {
+    if (!settingsConfigured) {
+      settingsConfigured = true;
+      Preferences p;
+      if (p.begin("oisetup", false)) { p.remove("fresh"); p.end(); }
+    }
     f.printf("{\"dev_name\":\"%s\",\"txrx_swapped\":%s,\"uart_rx_pin\":%d,\"uart_tx_pin\":%d,\"ap_fallback\":%s,\"sd_enabled\":%s,\"can_mode\":%s,\"can_node_id\":%d,\"can_speed\":%d,\"can_rx_pin\":%d,\"can_tx_pin\":%d,\"can_pwr_pin\":%d,\"can_pwr_inv\":%s,\"can_en_pin\":%d,\"can_en_inv\":%s,\"can_led_pin\":%d,\"can_led_inv\":%s,\"can_nodes\":%s,\"serial_console\":%s%s}",
              jsonEscape(deviceName).c_str(),
              txrxSwapped ? "true" : "false",
@@ -2625,6 +2698,11 @@ static void sendSettingsJson()
     json += uartTxPin;
     json += ",\"ap_fallback\":";
     json += apFallback ? "true" : "false";
+    json += ",\"configured\":";
+    json += settingsConfigured ? "true" : "false";
+    json += ",\"ap_ssid\":\"" + jsonEscape(WiFi.softAPSSID()) + "\"";
+    json += ",\"ap_default_pw\":";
+    json += apUsesDefaultPassword() ? "true" : "false";
     json += ",\"sd_available\":";
     json += SD_AVAILABLE ? "true" : "false";
     json += ",\"sd_enabled\":";
@@ -3424,6 +3502,7 @@ void setup(void){
   // Initialize SPIFFS early so we can load settings before UART init
   SPIFFS.begin();
   cfgBootSync(); // put back config an OTA erased, before anything reads it
+  detectFreshInstall(); // before Wi-Fi starts: it looks for the driver's NVS
   loadSettings();
   authLoad(); // users (NVS): decides whether sign-in is required
   canVirtualLoad();
@@ -3515,6 +3594,7 @@ void setup(void){
   // AP-fallback boots station-only: the AP appears (via staCheck) only if the
   // station can't connect within its grace period
   WiFi.mode(apFallback ? WIFI_STA : WIFI_AP_STA);
+  applyStarterApPassword(); // fresh install only: no open access point
   //WiFi.setPhyMode(WIFI_PHY_MODE_11B);
   WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_19_5dBm);//25); //dbm

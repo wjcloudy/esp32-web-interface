@@ -707,6 +707,10 @@ const ICONS = {
   record: '<circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="4.5" fill="currentColor" stroke="none"/>',
   recstop: '<circle cx="12" cy="12" r="9.5"/><rect x="8" y="8" width="8" height="8" rx="1.5" fill="currentColor" stroke="none"/>',
   fullscreen: '<path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/>',
+  // first-run setup: a serial plug, a bus with two nodes, a warning triangle
+  plug: '<path d="M9 2v6M15 2v6"/><path d="M6 8h12v4a6 6 0 0 1-12 0z"/><path d="M12 18v4"/>',
+  bus: '<line x1="2" y1="12" x2="22" y2="12"/><rect x="4" y="3" width="6" height="5" rx="1"/><rect x="14" y="16" width="6" height="5" rx="1"/><line x1="7" y1="8" x2="7" y2="12"/><line x1="17" y1="12" x2="17" y2="16"/>',
+  alert: '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
 };
 const Icon = ({ n, size = 13 }) => html`<span class="btn-ic" dangerouslySetInnerHTML=${{
   __html: '<svg width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + (ICONS[n] || '') + '</svg>'
@@ -4096,7 +4100,8 @@ const Settings = () => {
 
         <div class="dash-box compact">
           <h3>Data Interface</h3>
-          <p style="color:var(--text2);font-size:.8rem;margin:0 0 .5rem">How this module talks to the inverter.</p>
+          <p style="color:var(--text2);font-size:.8rem;margin:0 0 .5rem">How this module talks to the inverter.
+            <button type="button" id="setup-open" class="link-btn" onclick=${openSetupGuide}>Guided setup</button></p>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:.5rem">
             <div class="seg" id="iface-seg">
               <button class=${!canMode ? 'sel' : ''} onclick=${() => setCanMode(false)}>UART (Serial)</button>
@@ -7361,8 +7366,185 @@ const Gauges = ({ dash = false }) => {
 
 // ==================== App ====================
 
+// ==================== First-run connection setup ====================
+// A freshly flashed (or erased) board has no saved settings, which the
+// firmware reports as `configured: false`. Instead of leaving the user to find
+// Settings → Data Interface, walk them through how the module talks to the
+// inverter (UART or CAN), their board's pins, and a first check. Updates and
+// OTA keep their settings, so those boards never see it. "Set up later" hides
+// it for this browser session; any saved setting ends it for good. Settings →
+// Data Interface → Guided setup opens it again.
+const SETUP_SKIP_KEY = 'oiSetupSkipped';
+const openSetupGuide = () => window.dispatchEvent(new Event('oi-open-setup'));
+const SetupOption = ({ sel, icon, title, sub, onClick, id }) => html`
+  <button type="button" id=${id} class=${'setup-opt' + (sel ? ' sel' : '')} aria-pressed=${sel ? 'true' : 'false'} onclick=${onClick}>
+    ${icon && html`<span class="setup-ic"><${Icon} n=${icon} /></span>`}
+    <span><span class="setup-t">${title}</span>${sub && html`<span class="setup-s">${sub}</span>`}</span>
+  </button>`;
+const presetPins = (b, can) => [
+  'RX ' + b.rx, 'TX ' + b.tx,
+  ...(can && b.pwr != null ? ['power ' + b.pwr] : []),
+  ...(can && b.en != null ? ['standby ' + b.en] : []),
+  ...(can && b.led != null ? ['LED ' + b.led] : []),
+].join(' · ');
+const SetupGuide = ({ info, onDone }) => {
+  const { dispatch } = useContext(Store);
+  const arch = info.arch || '';
+  const [step, setStep] = useState(1);
+  const [conn, setConn] = useState(info.can_mode ? 'can' : 'uart');
+  const [board, setBoard] = useState('');
+  const [rx, setRx] = useState('');
+  const [tx, setTx] = useState('');
+  const [speed, setSpeed] = useState(2); // 0/1/2 = 125/250/500 kbps
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null); // { ok, title, note }
+  const [err, setErr] = useState('');
+  const isCan = conn === 'can';
+  // Only presets built for this chip, as on the Settings page; an unknown
+  // chip gets just the custom pins rather than another chip's pin numbers
+  const presets = (isCan ? CAN_BOARD_PRESETS : UART_BOARD_PRESETS).filter(b => arch && b.arch === arch);
+  const preset = presets.find(b => b.id === board);
+  const pickConn = (c) => {
+    if (c === conn) return;
+    setConn(c); setBoard(''); setErr('');
+  };
+  const pickBoard = (id) => {
+    setBoard(id); setErr('');
+    if (id === 'custom') {
+      setRx(String(isCan ? (info.can_rx_pin ?? 4) : (info.uart_rx_pin ?? 1)));
+      setTx(String(isCan ? (info.can_tx_pin ?? 5) : (info.uart_tx_pin ?? 3)));
+    }
+  };
+  const pins = () => preset || { rx: parseInt(rx, 10), tx: parseInt(tx, 10) };
+  const post = async (nodes) => {
+    const b = pins();
+    const p = new URLSearchParams();
+    p.set('can_mode', isCan ? '1' : '0');
+    if (isCan) {
+      p.set('can_speed', speed);
+      p.set('can_rx_pin', b.rx); p.set('can_tx_pin', b.tx);
+      p.set('can_pwr_pin', b.pwr != null ? b.pwr : ''); p.set('can_pwr_inv', b.pwrInv ? '1' : '0');
+      p.set('can_en_pin', b.en != null ? b.en : ''); p.set('can_en_inv', b.enInv ? '1' : '0');
+      p.set('can_led_pin', b.led != null ? b.led : ''); p.set('can_led_inv', b.ledInv ? '1' : '0');
+      if (nodes) { p.set('can_nodes', JSON.stringify(nodes)); p.set('can_node_id', nodes[0].nodeId); }
+    } else {
+      p.set('uart_rx_pin', b.rx); p.set('uart_tx_pin', b.tx);
+    }
+    const r = await fetch('/settings?' + p.toString(), { method: 'POST' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+  };
+  const next = () => {
+    if (step === 2) {
+      if (!board) { setErr('Pick your board, or Custom pins.'); return; }
+      if (board === 'custom') {
+        const r = parseInt(rx, 10), t = parseInt(tx, 10);
+        if (!(r >= 0 && r <= 48) || !(t >= 0 && t <= 48)) { setErr('Enter RX and TX GPIO numbers from 0 to 48.'); return; }
+        if (r === t) { setErr('RX and TX must be different pins.'); return; }
+      }
+    }
+    setErr(''); setStep(step + 1);
+  };
+  const run = async () => {
+    setBusy(true); setErr('');
+    try {
+      await post();
+      dispatch({ type: 'SET_CAN_CONFIG', payload: { canMode: isCan, canNodeId: info.can_node_id || 1 } });
+      await new Promise(r => setTimeout(r, 1200)); // let the link come up on the new pins
+      if (isCan) {
+        let devices = [];
+        try { const r = await fetch('/can-scan'); if (r.ok) devices = await r.json(); } catch (e) { /* none */ }
+        if (Array.isArray(devices) && devices.length) {
+          const nodes = devices.map((d, i) => ({ nodeId: d.nodeId, serial: d.serial, name: '', default: i === 0 }));
+          dispatch({ type: 'SET_CAN_NODES', payload: nodes });
+          dispatch({ type: 'SET_CAN_CONFIG', payload: { canMode: true, canNodeId: nodes[0].nodeId } });
+          dispatch({ type: 'SET_CAN_NODE', payload: nodes[0].nodeId });
+          await post(nodes); // the found nodes are kept with a save, as on the Settings page
+          setResult({ ok: true, title: 'Found ' + nodes.length + (nodes.length > 1 ? ' devices' : ' device') + ' on the bus',
+            note: 'Node ' + nodes[0].nodeId + ' is the default. You can rename the nodes under Settings → Data Interface.' });
+        } else {
+          setResult({ ok: false, title: 'No inverter found on the bus',
+            note: 'Check the CAN H and L wiring and termination, that the inverter is powered, and that the bus speed matches. Most OpenInverter boards use 500 kbps.' });
+        }
+      } else {
+        let answer = null;
+        try {
+          const ac = new AbortController();
+          const t = setTimeout(() => ac.abort(), 5000);
+          const r = await fetch('/cmd?cmd=json', { signal: ac.signal });
+          clearTimeout(t);
+          if (r.ok) answer = await r.json();
+        } catch (e) { /* no reply */ }
+        if (answer && typeof answer === 'object' && Object.keys(answer).length) {
+          const v = answer.version;
+          const venums = v ? parseEnums(v.unit) : null;
+          const fw = v ? ((venums && venums[v.value]) || v.value) : '';
+          dispatch({ type: 'SET_PARAMS', payload: answer });
+          setResult({ ok: true, title: 'The inverter answered', note: fw ? 'Firmware ' + fw + '.' : '' });
+        } else {
+          setResult({ ok: false, title: 'No answer from the inverter',
+            note: 'Check the wiring and that the inverter is powered. If RX and TX are crossed, go back and pick the other UART preset.' });
+        }
+      }
+      setStep(4);
+    } catch (e) {
+      setErr("Couldn't save the settings. Check you're still connected to the module, then try again.");
+    }
+    setBusy(false);
+  };
+  const skip = () => {
+    try { sessionStorage.setItem(SETUP_SKIP_KEY, '1'); } catch (e) { /* private mode */ }
+    onDone();
+  };
+  const dot = (n, label) => html`<span class=${'setup-dot' + (step >= n ? ' on' : '')}>${n}</span><span class="setup-dl">${label}</span>`;
+  return html`<${Modal} id="setup" title="Connect to your inverter" onClose=${skip}>
+    <div class="setup-steps" aria-hidden="true">${dot(1, 'Connection')}<span class="setup-line"></span>${dot(2, 'Board')}<span class="setup-line"></span>${dot(3, 'Check')}</div>
+    ${step === 1 && html`
+      <p class="setup-lead">How is this module wired to the inverter?</p>
+      <${SetupOption} id="setup-uart" sel=${!isCan} icon="plug" title="UART (serial)" sub="Plugged into the inverter's serial header, like a Wemos on a ZombieVerter" onClick=${() => pickConn('uart')} />
+      <${SetupOption} id="setup-can" sel=${isCan} icon="bus" title="CAN bus" sub="Talks CANopen through a CAN transceiver, like the CanLite or T-CAN485" onClick=${() => pickConn('can')} />`}
+    ${step === 2 && html`
+      <p class="setup-lead">${presets.length ? 'Pick your board. Only boards built on this chip are listed.' : 'Enter the pins your board uses.'}</p>
+      ${presets.map(b => html`<${SetupOption} id=${'setup-b-' + b.id} sel=${board === b.id} title=${b.name} sub=${presetPins(b, isCan)} onClick=${() => pickBoard(b.id)} />`)}
+      <${SetupOption} id="setup-b-custom" sel=${board === 'custom'} title="Custom pins" sub=${isCan ? 'Enter the CAN RX and TX pins' : 'Enter the UART RX and TX pins'} onClick=${() => pickBoard('custom')} />
+      ${board === 'custom' && html`
+        <div class="setup-pins">
+          <label>RX pin <input id="setup-rx" type="number" min="0" max="48" value=${rx} oninput=${e => { setRx(e.target.value); setErr(''); }} /></label>
+          <label>TX pin <input id="setup-tx" type="number" min="0" max="48" value=${tx} oninput=${e => { setTx(e.target.value); setErr(''); }} /></label>
+        </div>`}`}
+    ${step === 3 && html`
+      <p class="setup-lead">${preset ? preset.name : 'Custom pins'}: ${presetPins(pins(), isCan)}</p>
+      ${isCan ? html`
+        <p class="settings-subhead">Bus speed</p>
+        <div class="seg" id="setup-speed">
+          ${[[0, '125 kbps'], [1, '250 kbps'], [2, '500 kbps']].map(([v, l]) => html`<button type="button" class=${speed === v ? 'sel' : ''} onclick=${() => setSpeed(v)}>${l}</button>`)}
+        </div>
+        <p class="setup-note">Saving switches the module to CAN, then scans the bus for inverters and keeps the ones it finds.</p>` : html`
+        <p class="setup-note">Saving switches the module to UART on these pins, then checks that the inverter answers.</p>`}`}
+    ${step === 4 && result && html`
+      <div class=${'setup-result ' + (result.ok ? 'ok' : 'bad')} role="status">
+        <${Icon} n=${result.ok ? 'check' : 'alert'} />
+        <span><span class="setup-t">${result.title}</span>${result.note && html`<span class="setup-s">${result.note}</span>`}</span>
+      </div>
+      <p class="setup-note">Settings saved. You can change them any time under Settings → Data Interface.</p>`}
+    ${info.ap_default_pw && step === 4 && html`
+      <p class="setup-note setup-wifi">This module's own Wi-Fi${info.ap_ssid ? html`, <b>${info.ap_ssid}</b>,` : ''} uses the default password <b>${'inverter123'}</b>. Change it under Settings → Wi-Fi.</p>`}
+    ${err && html`<p class="auth-err" role="alert">${err}</p>`}
+    <div class="setup-foot">
+      ${step < 4 ? html`<button type="button" id="setup-skip" class="setup-later" onclick=${skip}>Set up later</button>` : html`<span></span>`}
+      <div class="setup-btns">
+        ${step > 1 && html`<button type="button" id="setup-back" onclick=${() => { setErr(''); setStep(step === 4 ? 3 : step - 1); }} disabled=${busy}>Back</button>`}
+        ${step < 3 && html`<button type="button" id="setup-next" class="primary" onclick=${next}>Next</button>`}
+        ${step === 3 && html`<button type="button" id="setup-run" class="primary" onclick=${run} disabled=${busy}>${busy ? (isCan ? 'Scanning…' : 'Checking…') : (isCan ? 'Save and scan' : 'Save and check')}</button>`}
+        ${step === 4 && html`<button type="button" id="setup-done" class="primary" onclick=${onDone}>${result && result.ok ? 'Open the Dashboard' : 'Finish anyway'}</button>`}
+      </div>
+    </div>
+  </${Modal}>`;
+};
+
 const App = () => {
   const [state, dispatch] = useReducer(reducer, initialState);
+  // First-run setup: the /settings reply of a board that has none saved yet
+  const [setupInfo, setSetupInfo] = useState(null);
   const store = useMemo(() => ({ state, dispatch }), [state]);
   // The poll effect below only re-runs on rate/logging changes, so it must
   // read the current tab through a ref — a closure would go stale and keep
@@ -7414,7 +7596,18 @@ const App = () => {
       if (data.can_nodes) dispatch({ type: 'SET_CAN_NODES', payload: data.can_nodes });
       if (typeof data.dev_name === 'string' && data.dev_name) dispatch({ type: 'SET_DEVICE_NAME', payload: data.dev_name });
       if (data.sse_port > 0) dispatch({ type: 'SET_SSE_PORT', payload: data.sse_port });
+      // A fresh install offers the connection setup (only an explicit false:
+      // older firmware and the live demo don't send the flag)
+      let skipped = false;
+      try { skipped = sessionStorage.getItem(SETUP_SKIP_KEY) === '1'; } catch (e) { /* private mode */ }
+      if (data.configured === false && can('admin') && !skipped) setSetupInfo(data);
     }).catch(() => {});
+  }, []);
+  // Settings → Data Interface → Guided setup opens it again, on fresh settings
+  useEffect(() => {
+    const open = () => fetch('/settings').then(r => r.json()).then(setSetupInfo).catch(() => {});
+    window.addEventListener('oi-open-setup', open);
+    return () => window.removeEventListener('oi-open-setup', open);
   }, []);
 
   // The device nickname names the browser tab too — invaluable with two
@@ -7550,6 +7743,7 @@ const App = () => {
           </div>
         </div>
       </div>
+      ${setupInfo && html`<${SetupGuide} info=${setupInfo} onDone=${() => setSetupInfo(null)} />`}
     </${Store.Provider}>
   `;
 };
