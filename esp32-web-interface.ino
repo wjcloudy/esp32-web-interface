@@ -135,6 +135,8 @@ bool apFallback = false; // true = AP broadcasts only while the station link is 
 bool wifiLowPower = false; // setting: always run Wi-Fi at low transmit power
 bool wifiLowPowerStart = false; // this boot started the radio at low power (setting or brownout); read by src/brownout_phy.cpp
 static bool wifiBrownoutStart = false; // ... because the last reset was a brownout
+static int cpuMhz = 240; // setting, applied at boot; a low-power start caps it at 160
+static bool validCpuMhz(int mhz) { return mhz == 240 || mhz == 160 || mhz == 80; } // Wi-Fi needs 80 or more
 
 // A low-power start holds until the next restart: the radio was calibrated for it
 static void applyWifiTxPower()
@@ -2606,12 +2608,13 @@ static void saveSettings(const String& canNodesJson)
 {
   File f = SPIFFS.open(SETTINGS_TMP, "w");
   if (f) {
-    size_t written = f.printf("{\"dev_name\":\"%s\",\"txrx_swapped\":%s,\"uart_rx_pin\":%d,\"uart_tx_pin\":%d,\"ap_fallback\":%s,\"wifi_low_power\":%s,\"sd_enabled\":%s,\"can_mode\":%s,\"can_node_id\":%d,\"can_speed\":%d,\"can_rx_pin\":%d,\"can_tx_pin\":%d,\"can_pwr_pin\":%d,\"can_pwr_inv\":%s,\"can_en_pin\":%d,\"can_en_inv\":%s,\"can_led_pin\":%d,\"can_led_inv\":%s,\"can_nodes\":%s,\"serial_console\":%s%s}",
+    size_t written = f.printf("{\"dev_name\":\"%s\",\"txrx_swapped\":%s,\"uart_rx_pin\":%d,\"uart_tx_pin\":%d,\"ap_fallback\":%s,\"wifi_low_power\":%s,\"cpu_mhz\":%d,\"sd_enabled\":%s,\"can_mode\":%s,\"can_node_id\":%d,\"can_speed\":%d,\"can_rx_pin\":%d,\"can_tx_pin\":%d,\"can_pwr_pin\":%d,\"can_pwr_inv\":%s,\"can_en_pin\":%d,\"can_en_inv\":%s,\"can_led_pin\":%d,\"can_led_inv\":%s,\"can_nodes\":%s,\"serial_console\":%s%s}",
              jsonEscape(deviceName).c_str(),
              txrxSwapped ? "true" : "false",
              uartRxPin, uartTxPin,
              apFallback ? "true" : "false",
              wifiLowPower ? "true" : "false",
+             cpuMhz,
              sdEnabled ? "true" : "false",
              canMode ? "true" : "false",
              canNodeId, canSpeed, canRxPin, canTxPin,
@@ -2671,6 +2674,11 @@ static void loadSettings()
 
       apFallback = json.indexOf("\"ap_fallback\":true") >= 0;
       wifiLowPower = json.indexOf("\"wifi_low_power\":true") >= 0;
+      int cm = json.indexOf("\"cpu_mhz\":");
+      if (cm >= 0) {
+        int mhz = json.substring(cm + 10).toInt();
+        if (validCpuMhz(mhz)) cpuMhz = mhz;
+      }
       serialConsoleEnabled = json.indexOf("\"serial_console\":true") >= 0;
       mqttPublisher.loadSettings(json);
       // Absent in older files → keep the build's default
@@ -2778,6 +2786,12 @@ static void handleSettings()
     saveSettings();
     applyWifiTxPower();
     server.send(200, "text/json", "{\"result\":\"ok\"}");
+  } else if (server.hasArg("cpu_mhz")) {
+    int mhz = server.arg("cpu_mhz").toInt();
+    if (!validCpuMhz(mhz)) { server.send(400, "text/json", "{\"error\":\"cpu_mhz must be 240, 160 or 80\"}"); return; }
+    cpuMhz = mhz; // takes effect at the next boot, see setup()
+    saveSettings();
+    server.send(200, "text/json", "{\"result\":\"ok\"}");
   } else if (server.hasArg("reset_settings")) {
     // Deliberate factory reset of the device config: now that it survives
     // updates, reflashing over Wi-Fi is no longer a way to clear it
@@ -2871,6 +2885,8 @@ static void sendSettingsJson()
     json += apFallback ? "true" : "false";
     json += ",\"wifi_low_power\":";
     json += wifiLowPower ? "true" : "false";
+    json += ",\"cpu_mhz\":";
+    json += cpuMhz;
     json += ",\"configured\":";
     json += settingsConfigured ? "true" : "false";
     json += ",\"ap_ssid\":\"" + jsonEscape(WiFi.softAPSSID()) + "\"";
@@ -2989,6 +3005,7 @@ static void handleWifiStatus()
   json += ",\"low_power_start\":\"";
   json += wifiBrownoutStart ? "brownout" : wifiLowPowerStart ? "setting" : "";
   json += "\",\"tx_dbm\":" + String(txPower / 4.0f, 1);
+  json += ",\"cpu_mhz\":" + String(getCpuFrequencyMhz());
   json += "}";
   server.send(200, "text/json", json);
 }
@@ -3744,11 +3761,13 @@ void setup(void){
   // After a brownout, or with the low power setting on, draw less for this
   // whole boot, so a weak supply gives a short-range access point instead of a
   // boot loop. Without the setting, any other restart goes back to full power.
-  // The radio's own start is limited in src/brownout_phy.cpp. The CPU stays at
-  // 160 MHz: going back to 240 would retune the PLL the running radio uses
+  // The radio's own start is limited in src/brownout_phy.cpp. The CPU speed
+  // is only set here: changing it later could retune the PLL the running radio
+  // uses
   wifiBrownoutStart = esp_reset_reason() == ESP_RST_BROWNOUT;
   wifiLowPowerStart = wifiBrownoutStart || wifiLowPower;
-  if (wifiLowPowerStart) setCpuFrequencyMhz(160);
+  const int bootMhz = (wifiLowPowerStart && cpuMhz > 160) ? 160 : cpuMhz;
+  if (bootMhz != (int)getCpuFrequencyMhz()) setCpuFrequencyMhz(bootMhz);
   authLoad(); // users (NVS): decides whether sign-in is required
   canVirtualLoad();
   canDriverSetRxHook(canVirtualRxHook);

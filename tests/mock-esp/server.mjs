@@ -110,7 +110,7 @@ function freshInverterState() {
 // Defaults of the firmware's settings globals (loadSettings with no file)
 function freshSettings() {
   return {
-    dev_name: '', txrx_swapped: false, uart_rx_pin: 1, uart_tx_pin: 3, ap_fallback: false, wifi_low_power: false,
+    dev_name: '', txrx_swapped: false, uart_rx_pin: 1, uart_tx_pin: 3, ap_fallback: false, wifi_low_power: false, cpu_mhz: 240,
     // SD support built in (SD_AVAILABLE), probing off by default (SD_DEFAULT_ENABLED 0), so no card
     sd_available: true, sd_enabled: false, sd_card: false,
     serial_console_available: false, serial_console: false,
@@ -768,10 +768,15 @@ export function createMockEsp({ port = 0, ssePort = 0 } = {}) {
           return text('{"result":"ok","rebooting":true}', 'text/json');
         }
         // Any saved setting writes settings.json: the board counts as set up
-        if (mayWrite && ['dev_name', 'ap_fallback', 'wifi_low_power', 'sd_enabled', 'serial_console', 'can_mode'].some(k => q.has(k))) settings.configured = true;
+        if (mayWrite && ['dev_name', 'ap_fallback', 'wifi_low_power', 'cpu_mhz', 'sd_enabled', 'serial_console', 'can_mode'].some(k => q.has(k))) settings.configured = true;
         if (mayWrite && q.has('dev_name')) { settings.dev_name = q.get('dev_name').slice(0, 32); return ok(); }
         if (mayWrite && q.has('ap_fallback')) { settings.ap_fallback = q.get('ap_fallback') === '1'; return ok(); }
         if (mayWrite && q.has('wifi_low_power')) { settings.wifi_low_power = q.get('wifi_low_power') === '1'; return ok(); }
+        if (mayWrite && q.has('cpu_mhz')) {
+          const mhz = Number(q.get('cpu_mhz'));
+          if (![240, 160, 80].includes(mhz)) return send(400, '{"error":"cpu_mhz must be 240, 160 or 80"}', 'text/json');
+          settings.cpu_mhz = mhz; return ok(); // the running speed only changes at boot
+        }
         // Saved, but the card is only probed at boot: sd_card doesn't change here
         if (mayWrite && q.has('sd_enabled')) { settings.sd_enabled = q.get('sd_enabled') === '1'; return ok(); }
         if (mayWrite && q.has('serial_console')) {
@@ -863,7 +868,7 @@ export function createMockEsp({ port = 0, ssePort = 0 } = {}) {
       }
       if (p === '/wifi-status') return json({
         sta_connected: true, rssi: -58, ssid: 'mocknet', ip: '192.168.1.42',
-        ap_active: !settings.ap_fallback, ap_clients: 0, ap_fallback: settings.ap_fallback, low_power_start: '', tx_dbm: settings.wifi_low_power ? 13 : 20,
+        ap_active: !settings.ap_fallback, ap_clients: 0, ap_fallback: settings.ap_fallback, low_power_start: '', tx_dbm: settings.wifi_low_power ? 13 : 20, cpu_mhz: 240,
       }, 'text/json');
       if (p === '/version') return text(otainfo.version); // both are WEB_VERSION on the device
       if (p === '/otainfo') return json(otainfo);

@@ -114,7 +114,8 @@ phone it installs to the home screen like an app.
 
    If the board keeps restarting instead, its supply may be too weak for Wi-Fi at full power (a
    brownout). After one, it starts Wi-Fi at low power by itself, with shorter range, and says so
-   under Settings → Wi-Fi. **Low power Wi-Fi** there keeps it that way on every start.
+   under Settings → Wi-Fi. **Low power Wi-Fi** there keeps it that way on every start. It also slows the CPU, which
+   you can set on its own under **Debug** in **Settings → Device & Connection**.
 
 4. **Pick a transport.** On a fresh install a guided setup opens: choose **UART** or **CAN bus**,
    then your board's preset (or custom pins), and it saves and checks the link, scanning for

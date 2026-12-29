@@ -4097,6 +4097,7 @@ const Settings = () => {
   const [wifiMsg, setWifiMsg] = useState('');
   const [wifiStatus, setWifiStatus] = useState(null); // live /wifi-status (rssi etc.)
   const [apFb, setApFb] = useState(false); // AP broadcasts only as fallback
+  const [cpuMhz, setCpuMhz] = useState(null); // CPU speed setting; null = firmware without it
   const [lowPw, setLowPw] = useState(null); // low Wi-Fi power setting; null = firmware without it
   const [sdInfo, setSdInfo] = useState(null); // { available, enabled, card } from /settings
   const [devName, setDevName] = useState(''); // friendly device nickname
@@ -4153,6 +4154,7 @@ const Settings = () => {
           const data = await r.json();
           setApFb(data.ap_fallback === true);
           if (data.wifi_low_power !== undefined) setLowPw(data.wifi_low_power === true);
+          if (data.cpu_mhz !== undefined) setCpuMhz(data.cpu_mhz);
           if (data.serial_console_available !== undefined)
             setSerialInfo({ available: data.serial_console_available === true, enabled: data.serial_console === true });
           // Older firmware doesn't report SD state — keep the box hidden
@@ -4238,6 +4240,22 @@ const Settings = () => {
       if (!r.ok) throw new Error('HTTP ' + r.status);
     } catch (e) { apply(!on); showToast("Couldn't change " + what + ': ' + e.message, 'error'); }
   };
+  const [askReboot, setAskReboot] = useState(false);
+  const [rebooting, setRebooting] = useState(false);
+  const onReboot = () => { setRebooting(true); setTimeout(() => setRebooting(false), 15000); };
+  const saveCpuMhz = async (mhz) => {
+    const before = cpuMhz;
+    setCpuMhz(mhz);
+    try {
+      const r = await fetch('/settings?cpu_mhz=' + mhz, { method: 'POST' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+    } catch (e) { setCpuMhz(before); showToast("Couldn't change the CPU speed: " + e.message, 'error'); }
+  };
+  // What the module runs at now, and what it would after a normal restart
+  // (low power Wi-Fi caps it at 160, as in the firmware's setup())
+  const cpuNow = wifiStatus ? wifiStatus.cpu_mhz : undefined;
+  const cpuNext = lowPw ? Math.min(cpuMhz, 160) : cpuMhz;
+  const cpuBrownout = !!wifiStatus && wifiStatus.low_power_start === 'brownout' && cpuNow < cpuMhz;
   const saveIface = async () => {
     const bad = pinsError(pins, canMode, { arch: boardArch, psram: boardPsram });
     if (bad) { setPinErr(bad); return; }
@@ -4430,7 +4448,7 @@ const Settings = () => {
             </div>
             <p class="set-help">
               For a module that keeps restarting on a weak supply. Limits transmit power to 13 dBm
-              instead of 20 dBm, so Wi-Fi range is shorter.
+              instead of 20 dBm, so Wi-Fi range is shorter, and the CPU to 160 MHz from the next restart.
               ${wifiStatus && wifiStatus.tx_dbm !== undefined
                 && html` <b id="wifi-tx-power">Now ${wifiStatus.tx_dbm} dBm (about ${Math.round(10 ** (wifiStatus.tx_dbm / 10))} mW).</b>`}
               ${!lowPw && wifiStatus && wifiStatus.low_power_start === 'setting'
@@ -4479,6 +4497,38 @@ const Settings = () => {
         </div>`}
 
         <${MqttCard} />
+
+        ${cpuMhz !== null && html`
+        <div class="dash-box compact" id="debug-box">
+          <h3>Debug</h3>
+          ${cpuBrownout && html`
+            <p class="set-warn" id="cpu-brownout" role="status">
+              <b>Slowed to ${cpuNow} MHz after a brownout.</b> ${' '}The supply voltage dropped and restarted the
+              module, so it runs slower to draw less.${' '}
+              ${cpuNext > cpuNow ? 'The next normal restart goes back to ' + cpuNext + ' MHz.'
+                : 'It stays at ' + cpuNext + ' MHz after a restart, as set.'}
+            </p>`}
+          <div class="set-stack">
+            <label class="set-field">CPU speed
+              <select id="cpu-mhz" value=${String(cpuMhz)} onchange=${e => saveCpuMhz(Number(e.target.value))}>
+                <option value="240">240 MHz (default)</option>
+                <option value="160">160 MHz</option>
+                <option value="80">80 MHz</option>
+              </select></label>
+          </div>
+          <p class="set-help">
+            A slower CPU draws less from a weak supply, but the web interface responds more slowly.
+            Applies after a restart.
+            ${lowPw && cpuMhz > 160 && html` <span id="cpu-capped">Low power Wi-Fi limits it to 160 MHz.</span>`}
+            ${cpuNow !== undefined && html` <b id="cpu-now">Now ${cpuNow} MHz.</b>`}
+          </p>
+          ${cpuNow !== undefined && cpuNext !== cpuNow && html`
+            <div class="set-actions" style="margin-top:.6rem;max-width:420px">
+              <span class="set-status dirty" id="cpu-restart" role="status">${rebooting ? 'Rebooting…' : 'Reboot to run at ' + cpuNext + ' MHz'}</span>
+              <${Gate} need="admin"><button id="cpu-reboot" class="danger" disabled=${rebooting} onclick=${() => setAskReboot(true)}><${Icon} n="power" />Reboot ESP32</button></${Gate}>
+            </div>`}
+          ${askReboot && html`<${ResetModal} which="esp32" onClose=${() => setAskReboot(false)} onConfirmed=${onReboot} />`}
+        </div>`}
 
         `}
         ${subTab === 'web' && html`
@@ -5709,6 +5759,23 @@ async function stopInverter() {
   return cleared ? r : r + DISARM_FAILED;
 }
 
+// Asks before resetting the inverter or rebooting the ESP32 (which: 'inverter' | 'esp32')
+const ResetModal = ({ which, onClose, onConfirmed }) => html`
+  <${Modal} id="reset-modal" title=${which === 'inverter' ? 'Reset inverter' : 'Reboot ESP32'} onClose=${onClose}>
+    <p>${which === 'inverter'
+      ? 'This will send a reset command to the inverter (STM32). The inverter will reboot. The web interface will remain accessible.'
+      : 'This will reboot the ESP32 itself. You will temporarily lose connection to the web interface.'}</p>
+    <div style="display:flex;gap:8px;margin-top:1rem">
+      <button onclick=${onClose}>Cancel</button>
+      <button id="reset-confirm" onclick=${async () => {
+        onClose();
+        if (onConfirmed) onConfirmed();
+        // The ESP32 can drop the connection before its reply arrives
+        try { await fetch(which === 'inverter' ? '/reset-inverter' : '/reboot'); } catch (e) { /* rebooting */ }
+      }} style="background:var(--red);color:#fff;border-color:transparent">Confirm</button>
+    </div>
+  </${Modal}>`;
+
 // Start/stop and reboot buttons
 const ActionsTile = ({ g }) => {
   const { state, dispatch } = useContext(Store);
@@ -5745,19 +5812,7 @@ const ActionsTile = ({ g }) => {
         </div>
       </${Modal}>`}
     ${confirmAction && confirmAction !== 'start' && html`
-      <${Modal} id="reset-modal" title=${confirmAction === 'inverter' ? 'Reset inverter' : 'Reboot ESP32'} onClose=${() => setConfirmAction(null)}>
-        <p>${confirmAction === 'inverter'
-          ? 'This will send a reset command to the inverter (STM32). The inverter will reboot. The web interface will remain accessible.'
-          : 'This will reboot the ESP32 itself. You will temporarily lose connection to the web interface.'}</p>
-        <div style="display:flex;gap:8px;margin-top:1rem">
-          <button onclick=${() => setConfirmAction(null)}>Cancel</button>
-          <button onclick=${async () => {
-            const which = confirmAction;
-            setConfirmAction(null);
-            await fetch(which === 'inverter' ? '/reset-inverter' : '/reboot');
-          }} style="background:var(--red);color:#fff;border-color:transparent">Confirm</button>
-        </div>
-      </${Modal}>`}`;
+      <${ResetModal} which=${confirmAction} onClose=${() => setConfirmAction(null)} />`}`;
 };
 
 // Raw CAN frame sender (CAN mode)

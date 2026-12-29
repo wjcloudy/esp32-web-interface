@@ -39,7 +39,7 @@
   const files = new Map(); // SPIFFS stand-in: name -> text
   for (const [name, content] of Object.entries(D.FILES)) files.set(name, JSON.stringify(content));
   const settings = {
-    dev_name: D.deviceName, txrx_swapped: false, uart_rx_pin: 1, uart_tx_pin: 3, ap_fallback: false, wifi_low_power: false,
+    dev_name: D.deviceName, txrx_swapped: false, uart_rx_pin: 1, uart_tx_pin: 3, ap_fallback: false, wifi_low_power: false, cpu_mhz: 240,
     configured: true, // a set-up module: the demo never shows the first-run connection setup
     can_mode: query.get('can') === '1', can_node_id: 1, can_speed: 2, can_rx_pin: 4, can_tx_pin: 5,
     can_pwr_pin: -1, can_pwr_inv: false, can_en_pin: -1, can_en_inv: false, can_led_pin: -1, can_led_inv: false, arch: 'esp32',
@@ -241,6 +241,7 @@
     if (q.has('dev_name')) { s.dev_name = q.get('dev_name').slice(0, 32); return ok(); }
     if (q.has('ap_fallback')) { s.ap_fallback = q.get('ap_fallback') === '1'; return ok(); }
     if (q.has('wifi_low_power')) { s.wifi_low_power = q.get('wifi_low_power') === '1'; return ok(); }
+    if (q.has('cpu_mhz')) { s.cpu_mhz = Number(q.get('cpu_mhz')); return ok(); }
     if (q.has('sd_enabled')) return ok();
     if (q.has('can_mode')) {
       s.can_mode = q.get('can_mode') === '1';
@@ -293,7 +294,7 @@
           .replaceAll('%staIP%', D.wifi.ip), 200, 'text/html');
       }
       case '/wifi-status': return reply({ sta_connected: true, rssi: D.wifi.rssi, ssid: D.wifi.staSSID, ip: D.wifi.ip,
-        ap_active: !settings.ap_fallback, ap_clients: 0, ap_fallback: settings.ap_fallback, low_power_start: '', tx_dbm: settings.wifi_low_power ? 13 : 20 }, 200, 'text/json');
+        ap_active: !settings.ap_fallback, ap_clients: 0, ap_fallback: settings.ap_fallback, low_power_start: '', tx_dbm: settings.wifi_low_power ? 13 : 20, cpu_mhz: 240 }, 200, 'text/json');
       // MQTT: shown as never set up; there's no broker to reach from a web page
       case '/mqtt':
         if (method === 'POST') return reply('{"error":"' + DEMO_NO + '"}', 400, 'application/json');

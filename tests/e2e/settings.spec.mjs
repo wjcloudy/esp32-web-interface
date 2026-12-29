@@ -272,6 +272,55 @@ test.describe('Settings tab', () => {
     await expect(page.locator('#wifi-power-restart')).toBeVisible();
   });
 
+  test('Debug: CPU speed saves, asks for a restart, and explains a brownout slowdown', async ({ page, mock }) => {
+    let live = { low_power_start: '', cpu_mhz: 240 };
+    await page.route('**/wifi-status', async r => {
+      const res = await r.fetch();
+      await r.fulfill({ response: res, json: { ...await res.json(), ...live } });
+    });
+    await openApp(page, mock);
+    await gotoTab(page, 'Settings');
+    const sel = page.locator('#cpu-mhz');
+    await expect(sel).toHaveValue('240');
+    await expect(page.locator('#cpu-now')).toHaveText('Now 240 MHz.');
+    await expect(page.locator('#cpu-restart')).toHaveCount(0);
+    await sel.selectOption('80');
+    await expect.poll(async () => (await mock.state()).settings.cpu_mhz).toBe(80);
+    await expect(page.locator('#cpu-restart')).toHaveText('Reboot to run at 80 MHz');
+
+    // The reboot is offered there, and asks first
+    let reboots = 0;
+    await page.route('**/reboot', r => { reboots++; live = { low_power_start: '', cpu_mhz: 80 }; return r.fulfill({ body: 'Rebooting...' }); });
+    await page.locator('#cpu-reboot').click();
+    await page.locator('#reset-modal-modal-overlay button', { hasText: 'Cancel' }).click();
+    await expect(page.locator('#reset-modal-modal-overlay')).toHaveCount(0);
+    expect(reboots).toBe(0);
+    await page.locator('#cpu-reboot').click();
+    await page.locator('#reset-confirm').click();
+    await expect.poll(() => reboots).toBe(1);
+    await expect(page.locator('#cpu-now')).toHaveText('Now 80 MHz.', { timeout: 10000 });
+    await expect(page.locator('#cpu-reboot')).toHaveCount(0);
+
+    // A brownout caps it at 160 for this boot
+    await sel.selectOption('240');
+    live = { low_power_start: 'brownout', cpu_mhz: 160 };
+    await expect(page.locator('#cpu-brownout')).toContainText('Slowed to 160 MHz after a brownout.', { timeout: 10000 });
+    await expect(page.locator('#cpu-brownout')).toContainText('goes back to 240 MHz');
+    await expect(page.locator('#cpu-reboot')).toBeVisible();
+
+    // Low power Wi-Fi keeps the cap, so a restart no longer brings 240 back
+    await page.locator('.toggle-row', { hasText: 'Low power Wi-Fi' }).locator('.slider').click();
+    await expect(page.locator('#cpu-brownout')).toContainText('stays at 160 MHz');
+    await expect(page.locator('#cpu-reboot')).toHaveCount(0);
+    await expect(page.locator('#cpu-capped')).toBeVisible();
+
+    // A refused change is put back
+    await page.route('**/settings?cpu_mhz=*', r => r.fulfill({ status: 500, body: 'nope' }));
+    await sel.selectOption('80');
+    await expect(page.locator('#oi-toasts .oi-toast')).toContainText("Couldn't change the CPU speed");
+    await expect(sel).toHaveValue('240');
+  });
+
   test('the Status tile sets its own figures; Settings no longer has a Dashboard picker', async ({ page, mock }) => {
     // A choice saved with the old Settings picker is still the Status tile's
     // default when its own Figures field is empty
