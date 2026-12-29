@@ -112,6 +112,10 @@ phone it installs to the home screen like an app.
    is `inverter123`, so change it under Settings → Wi-Fi) and browse to http://192.168.4.1/ - or,
    once it is on your network (Settings → Wi-Fi), to http://inverter.local/ (or `<device name>.local`).
 
+   If the board keeps restarting instead, its supply may be too weak for Wi-Fi at full power (a
+   brownout). After one, it starts Wi-Fi at low power by itself, with shorter range, and says so
+   under Settings → Wi-Fi. **Low power Wi-Fi** there keeps it that way on every start.
+
 4. **Pick a transport.** On a fresh install a guided setup opens: choose **UART** or **CAN bus**,
    then your board's preset (or custom pins), and it saves and checks the link, scanning for
    devices in CAN mode. You can run it again, or set everything by hand, in **Settings → Device &

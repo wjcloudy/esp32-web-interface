@@ -1376,6 +1376,8 @@ optgroup { background: var(--surface2); color: var(--text3); font-style: normal;
 .set-field > input, .set-field > select { width: 100%; box-sizing: border-box; font-weight: 400; }
 .set-hint { font-weight: 400; color: var(--text3); margin-left: 4px; }
 .set-help { color: var(--text3); font-size: .74rem; line-height: 1.45; margin: .4rem 0 0; max-width: 60ch; }
+.set-warn { box-sizing: border-box; max-width: 420px; font-size: .78rem; line-height: 1.45; margin: .4rem 0 .6rem; padding: .5rem .7rem; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--amber) 34%, transparent); background: color-mix(in srgb, var(--amber) 9%, var(--surface)); color: var(--text); }
 .set-msg { color: var(--accent); font-size: .78rem; font-weight: 600; margin: .5rem 0 0; }
 .set-inline { display: flex; gap: 8px; max-width: 420px; }
 .set-inline > input { flex: 1; min-width: 0; }

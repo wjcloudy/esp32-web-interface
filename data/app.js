@@ -4097,6 +4097,7 @@ const Settings = () => {
   const [wifiMsg, setWifiMsg] = useState('');
   const [wifiStatus, setWifiStatus] = useState(null); // live /wifi-status (rssi etc.)
   const [apFb, setApFb] = useState(false); // AP broadcasts only as fallback
+  const [lowPw, setLowPw] = useState(null); // low Wi-Fi power setting; null = firmware without it
   const [sdInfo, setSdInfo] = useState(null); // { available, enabled, card } from /settings
   const [devName, setDevName] = useState(''); // friendly device nickname
   const [devMsg, setDevMsg] = useState('');
@@ -4151,6 +4152,7 @@ const Settings = () => {
         if (r.ok) {
           const data = await r.json();
           setApFb(data.ap_fallback === true);
+          if (data.wifi_low_power !== undefined) setLowPw(data.wifi_low_power === true);
           if (data.serial_console_available !== undefined)
             setSerialInfo({ available: data.serial_console_available === true, enabled: data.serial_console === true });
           // Older firmware doesn't report SD state — keep the box hidden
@@ -4413,6 +4415,28 @@ const Settings = () => {
             back automatically if that connection drops. Anyone already connected through the AP
             is never kicked. ${wifiStatus && html`<b>AP is ${wifiStatus.ap_active ? 'broadcasting' + (wifiStatus.ap_clients ? ' (' + wifiStatus.ap_clients + ' client' + (wifiStatus.ap_clients > 1 ? 's' : '') + ')' : '') : 'off — fallback armed'}.</b>`}
           </p>
+          ${lowPw !== null && html`
+            <p class="settings-subhead">Wi-Fi power</p>
+            ${wifiStatus && wifiStatus.low_power_start === 'brownout' && html`
+              <p class="set-warn" id="wifi-brownout" role="status">
+                <b>Running at low power after a brownout.</b> ${' '}The supply voltage dropped and restarted the
+                module, so it started Wi-Fi at low power, with shorter range. Check the USB port, cable or
+                supply. ${lowPw ? 'Low power is also set below, so it stays on after a restart.'
+                  : 'The next normal restart goes back to normal power, unless you turn on Low power below.'}
+              </p>`}
+            <div class="set-stack">
+              <${ToggleRow} label="Low power Wi-Fi" checked=${lowPw}
+                onChange=${v => saveToggle('wifi_low_power', v, setLowPw, 'the Wi-Fi power')} />
+            </div>
+            <p class="set-help">
+              For a module that keeps restarting on a weak supply. Limits transmit power to 13 dBm
+              instead of 20 dBm, so Wi-Fi range is shorter.
+              ${wifiStatus && wifiStatus.tx_dbm !== undefined
+                && html` <b id="wifi-tx-power">Now ${wifiStatus.tx_dbm} dBm (about ${Math.round(10 ** (wifiStatus.tx_dbm / 10))} mW).</b>`}
+              ${!lowPw && wifiStatus && wifiStatus.low_power_start === 'setting'
+                && html` <b id="wifi-power-restart">Restart the module to go back to normal power.</b>`}
+            </p>
+          `}
         </div>
 
         <div class="dash-box compact">

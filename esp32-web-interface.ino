@@ -132,6 +132,19 @@ bool txrxSwapped = true; // default: swapped for Wemos/OI/Zombie boards
 int uartRxPin = INVERTER_RX; // configurable UART pins (the swap toggle flips their roles)
 int uartTxPin = INVERTER_TX;
 bool apFallback = false; // true = AP broadcasts only while the station link is down
+bool wifiLowPower = false; // setting: always run Wi-Fi at low transmit power
+bool wifiLowPowerStart = false; // this boot started the radio at low power (setting or brownout); read by src/brownout_phy.cpp
+static bool wifiBrownoutStart = false; // ... because the last reset was a brownout
+
+// A low-power start holds until the next restart: the radio was calibrated for it
+static void applyWifiTxPower()
+{
+  // In 0.25 dBm steps: 13 dBm, or 20, the most the radio does. Not
+  // WiFi.setTxPower(): it refuses until the "started" event has been handled,
+  // so right after WiFi.mode() it silently did nothing
+  esp_err_t err = esp_wifi_set_max_tx_power((wifiLowPower || wifiLowPowerStart) ? 52 : 80);
+  if (err != ESP_OK) DBG_OUTPUT_PORT.printf("Wi-Fi: setting the transmit power failed: %s\n", esp_err_to_name(err));
+}
 // False only on a fresh install (a new or fully erased board) until the first
 // settings save: the web UI then offers its first-run connection setup. A board
 // updated from an older version counts as configured even if it never saved
@@ -2593,11 +2606,12 @@ static void saveSettings(const String& canNodesJson)
 {
   File f = SPIFFS.open(SETTINGS_TMP, "w");
   if (f) {
-    size_t written = f.printf("{\"dev_name\":\"%s\",\"txrx_swapped\":%s,\"uart_rx_pin\":%d,\"uart_tx_pin\":%d,\"ap_fallback\":%s,\"sd_enabled\":%s,\"can_mode\":%s,\"can_node_id\":%d,\"can_speed\":%d,\"can_rx_pin\":%d,\"can_tx_pin\":%d,\"can_pwr_pin\":%d,\"can_pwr_inv\":%s,\"can_en_pin\":%d,\"can_en_inv\":%s,\"can_led_pin\":%d,\"can_led_inv\":%s,\"can_nodes\":%s,\"serial_console\":%s%s}",
+    size_t written = f.printf("{\"dev_name\":\"%s\",\"txrx_swapped\":%s,\"uart_rx_pin\":%d,\"uart_tx_pin\":%d,\"ap_fallback\":%s,\"wifi_low_power\":%s,\"sd_enabled\":%s,\"can_mode\":%s,\"can_node_id\":%d,\"can_speed\":%d,\"can_rx_pin\":%d,\"can_tx_pin\":%d,\"can_pwr_pin\":%d,\"can_pwr_inv\":%s,\"can_en_pin\":%d,\"can_en_inv\":%s,\"can_led_pin\":%d,\"can_led_inv\":%s,\"can_nodes\":%s,\"serial_console\":%s%s}",
              jsonEscape(deviceName).c_str(),
              txrxSwapped ? "true" : "false",
              uartRxPin, uartTxPin,
              apFallback ? "true" : "false",
+             wifiLowPower ? "true" : "false",
              sdEnabled ? "true" : "false",
              canMode ? "true" : "false",
              canNodeId, canSpeed, canRxPin, canTxPin,
@@ -2656,6 +2670,7 @@ static void loadSettings()
       }
 
       apFallback = json.indexOf("\"ap_fallback\":true") >= 0;
+      wifiLowPower = json.indexOf("\"wifi_low_power\":true") >= 0;
       serialConsoleEnabled = json.indexOf("\"serial_console\":true") >= 0;
       mqttPublisher.loadSettings(json);
       // Absent in older files → keep the build's default
@@ -2758,6 +2773,11 @@ static void handleSettings()
     if (!apFallback && WiFi.getMode() != WIFI_AP_STA && WiFi.getMode() != WIFI_AP)
       WiFi.mode(WIFI_AP_STA);
     server.send(200, "text/json", "{\"result\":\"ok\"}");
+  } else if (server.hasArg("wifi_low_power")) {
+    wifiLowPower = (server.arg("wifi_low_power") == "1");
+    saveSettings();
+    applyWifiTxPower();
+    server.send(200, "text/json", "{\"result\":\"ok\"}");
   } else if (server.hasArg("reset_settings")) {
     // Deliberate factory reset of the device config: now that it survives
     // updates, reflashing over Wi-Fi is no longer a way to clear it
@@ -2849,6 +2869,8 @@ static void sendSettingsJson()
     json += uartTxPin;
     json += ",\"ap_fallback\":";
     json += apFallback ? "true" : "false";
+    json += ",\"wifi_low_power\":";
+    json += wifiLowPower ? "true" : "false";
     json += ",\"configured\":";
     json += settingsConfigured ? "true" : "false";
     json += ",\"ap_ssid\":\"" + jsonEscape(WiFi.softAPSSID()) + "\"";
@@ -2961,6 +2983,12 @@ static void handleWifiStatus()
   json += WiFi.softAPgetStationNum();
   json += ",\"ap_fallback\":";
   json += apFallback ? "true" : "false";
+  // Why this boot started the radio at low power ("" = it didn't)
+  int8_t txPower = 0; // in 0.25 dBm steps
+  esp_wifi_get_max_tx_power(&txPower);
+  json += ",\"low_power_start\":\"";
+  json += wifiBrownoutStart ? "brownout" : wifiLowPowerStart ? "setting" : "";
+  json += "\",\"tx_dbm\":" + String(txPower / 4.0f, 1);
   json += "}";
   server.send(200, "text/json", json);
 }
@@ -3686,7 +3714,7 @@ static void reportResetReason()
     case ESP_RST_DEEPSLEEP: why = "wake from deep sleep"; break;
     case ESP_RST_BROWNOUT:
       why = "brownout";
-      hint = " (supply voltage dipped, usually when Wi-Fi starts: try a stronger USB port or supply)";
+      hint = " (supply voltage dipped, usually when Wi-Fi starts: try a stronger USB port or supply). Starting Wi-Fi at low power";
       break;
     case ESP_RST_SDIO:      why = "SDIO"; break;
     default:                why = "unknown"; break;
@@ -3713,6 +3741,14 @@ void setup(void){
   cfgBootSync(); // put back config an OTA erased, before anything reads it
   detectFreshInstall(); // before Wi-Fi starts: it looks for the driver's NVS
   loadSettings();
+  // After a brownout, or with the low power setting on, draw less for this
+  // whole boot, so a weak supply gives a short-range access point instead of a
+  // boot loop. Without the setting, any other restart goes back to full power.
+  // The radio's own start is limited in src/brownout_phy.cpp. The CPU stays at
+  // 160 MHz: going back to 240 would retune the PLL the running radio uses
+  wifiBrownoutStart = esp_reset_reason() == ESP_RST_BROWNOUT;
+  wifiLowPowerStart = wifiBrownoutStart || wifiLowPower;
+  if (wifiLowPowerStart) setCpuFrequencyMhz(160);
   authLoad(); // users (NVS): decides whether sign-in is required
   canVirtualLoad();
   canDriverSetRxHook(canVirtualRxHook);
@@ -3803,10 +3839,10 @@ void setup(void){
   // AP-fallback boots station-only: the AP appears (via staCheck) only if the
   // station can't connect within its grace period
   WiFi.mode(apFallback ? WIFI_STA : WIFI_AP_STA);
+  applyWifiTxPower();
   applyStarterApPassword(); // fresh install only: no open access point
   //WiFi.setPhyMode(WIFI_PHY_MODE_11B);
   WiFi.setSleep(false);
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);//25); //dbm
   WiFi.setHostname(mdnsHost.c_str());
   WiFi.begin();
   sta_tick.attach(10, staCheck);

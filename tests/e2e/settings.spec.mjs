@@ -240,6 +240,38 @@ test.describe('Settings tab', () => {
     await expect.poll(async () => (await mock.state()).settings.ap_fallback).toBe(true);
   });
 
+  test('low power Wi-Fi: the toggle saves, and a brownout start is explained', async ({ page, mock }) => {
+    let start = '';
+    await page.route('**/wifi-status', async r => {
+      const res = await r.fetch();
+      await r.fulfill({ response: res, json: { ...await res.json(), low_power_start: start } });
+    });
+    await openApp(page, mock);
+    await gotoTab(page, 'Settings');
+    const row = page.locator('.toggle-row', { hasText: 'Low power Wi-Fi' });
+    await expect(row.locator('input')).not.toBeChecked();
+    await expect(page.locator('#wifi-signal')).toBeVisible(); // status loaded
+    await expect(page.locator('#wifi-brownout')).toHaveCount(0);
+    await expect(page.locator('#wifi-power-restart')).toHaveCount(0);
+
+    // Fell back on its own: the notice shows while the setting stays off
+    start = 'brownout';
+    await expect(page.locator('#wifi-brownout')).toContainText('goes back to normal power', { timeout: 10000 });
+    await expect(row.locator('input')).not.toBeChecked();
+    await row.locator('.slider').click();
+    await expect.poll(async () => (await mock.state()).settings.wifi_low_power).toBe(true);
+    await expect(page.locator('#wifi-brownout')).toContainText('stays on after a restart');
+    await expect(page.locator('#wifi-tx-power')).toHaveText('Now 13 dBm (about 20 mW).', { timeout: 10000 });
+
+    // Started low because of the setting, then turned off: needs a restart
+    start = 'setting';
+    await expect(page.locator('#wifi-brownout')).toHaveCount(0, { timeout: 10000 });
+    await expect(page.locator('#wifi-power-restart')).toHaveCount(0);
+    await row.locator('.slider').click();
+    await expect.poll(async () => (await mock.state()).settings.wifi_low_power).toBe(false);
+    await expect(page.locator('#wifi-power-restart')).toBeVisible();
+  });
+
   test('the Status tile sets its own figures; Settings no longer has a Dashboard picker', async ({ page, mock }) => {
     // A choice saved with the old Settings picker is still the Status tile's
     // default when its own Figures field is empty
